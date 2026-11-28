@@ -201,3 +201,51 @@ TestCooperativeLevel 解引用空指针 → 崩溃**。
   让消息循环别崩；或
 - 继续修 `PG3Rendr.dll` 的显示模式选择（工作区已有 `frida_force32.py` 等实验），
   让 DirectDraw 初始化真正成功——这是更根本的解法。
+
+---
+
+## 9. 渲染修复与窗口化：实测结论（2026-11-28）
+
+### 9.1 崩溃根因与修复（已解决）
+
+`RenderErr.txt` 的 `desired fullscreen display mode not supported` 已定位：
+`PG3Rendr!sub_100ED560(w,h,bpp)` 的默认 bpp 算法会请求 **16 位色**，
+而现代 Windows 的 DirectDraw `SetDisplayMode(800,600,16)` 返回 `E_NOTIMPL`
+（用 `ddset.py` 实测：16 位全 E_NOTIMPL，32 位 S_OK）。
+
+**修复**：inline hook `sub_100ED560` 入口，把栈参数 bpp 改成 32。
+Frida 实验（`frida_force32.py`）+ 插件均验证：改完后渲染器输出
+`Device open succeeded` / `Using HW: DrawPrimitive`，游戏正常进主菜单，不再崩溃。
+
+### 9.2 窗口化路径（PG3Rendr!sub_100F4F60）
+
+IDA 反汇编确认配置结构 `cfg` 布局：
+- `cfg+00` = HWND
+- `cfg+08` = flags（含 bpp 位：`&4 ? 8 : (&0x10 ? 32 : 16)`）
+- `cfg+0C` / `cfg+10` = 渲染宽/高（传给 `sub_100F53F0`，mode==2 时用）
+- `cfg+14` = 模式：0=窗口化 / 1=独占全屏 / 2=offscreen
+
+hook 入口把 `cfg+14` 从 1 改成 0 → 走窗口化分支，该分支调
+`GetClientRect(hwnd)` 取尺寸，**不调用 `SetDisplayMode`**，因此绕开 16 位问题。
+
+### 9.3 反复踩坑与最终结论（重要）
+
+以下几条都是**实测失败**的路径，别再走：
+
+| 尝试 | 结果 | 原因 |
+|---|---|---|
+| 窗口设 2560x1440 / 2048x1152 | 崩溃 | 老渲染器建不了大 backbuffer/ZBuffer（>2048 报 `ZBuffer Surface Attachment failed`） |
+| 独占全屏分辨率改 1920x1080 / 2560x1440 | 崩溃 | 同上 |
+| 改 `cfg+0C/+10` 渲染尺寸 | 画面仍 800x600 | 游戏逻辑分辨率写死 800x600，画布大了内容不跟着变 |
+| `GWL_STYLE` 改成 `WS_OVERLAPPEDWINDOW` | client 变 0×0 → `BackBuffer Surface Creation failed` | 游戏自定义 WndProc 会把带边框样式算成 0 客户区 |
+| subclass 窗口过程做拖动 | 画面全黑 | 游戏 WndProc 指针特殊（`0xFFFF0F73`），替换后自绘失效 |
+| 窗口居中 (880,420) | 画面全黑 | **DirectDraw clipper 绑定窗口创建位置**，窗口不在 (0,0) 就不画 |
+
+### 9.4 最终可用配置
+
+`WindowMode=1` + `WindowWidth=800` + `WindowHeight=600` + `WindowX=0` + `WindowY=0`
++ `ForceBPP=1`：无边框 800×600 窗口贴在屏幕左上角，画面完整铺满、不崩溃、
+鼠标可自由移动（SkipClipCursor=1）。这是唯一同时满足"稳定 + 画面正常"的方案。
+
+**遗留限制**：无法加真实标题栏、无法居中——均为 2001 年渲染器的硬性限制。
+`WindowMode=2`（居中）和 `WindowX/Y` 非 0 仅作实验保留，实测会黑屏。

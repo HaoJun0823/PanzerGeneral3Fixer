@@ -51,7 +51,22 @@ python Tools/build/verify.py
 
 工具链：VS2017 v141 x86 + Win10 SDK，无需 MinHook / NuGet。
 
+## 渲染修复与窗口化（已实现）
+
+进游戏后黑屏崩溃的根因是游戏默认请求 800x600x16 全屏，现代 Windows 的
+DirectDraw 不支持 16 位 `SetDisplayMode`。插件 hook `PG3Rendr!sub_100ED560`
+把色深强制为 32 位，并提供 3 种窗口模式（`PG3Fix.ini` 的 `WindowMode`）：
+
+- `0` = 独占全屏
+- `1` = 无边框窗口 800x600（**默认，最稳**，画面完整铺满）
+- `2` = 同上但尝试居中（老渲染器 clipper 绑定创建位置，实测会黑屏，仅实验保留）
+
+窗口尺寸通过 `WindowWidth/WindowHeight` 配置；游戏逻辑分辨率写死 800x600，
+改大只会让画面缩在角落，别乱调。详细踩坑记录与原因见
+`Documents/HOOK_NOTES.md` 第 9 节。
+
 ## 后续
 
-渲染报错（`RenderErr.txt`: "desired fullscreen display mode not supported"）尚未处理，
-工作区已有针对 `PG3Rendr.dll` 的 Frida 探测脚本，可作为下一个 hook 功能候选。
+若要真正实现"带标题栏 + 自由居中"的标准窗口，需要 hook 游戏的
+`CreateWindowEx` 在窗口**创建时**就设好样式和位置（创建后再改会因
+custom WndProc / DirectDraw clipper 导致黑屏）。工作量较大，暂未实现。
