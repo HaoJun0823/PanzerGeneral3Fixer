@@ -39,7 +39,7 @@ I:/LocalGames/PGIII Scorched Earth/
 PG3Fix_DLL/          C++ 源码（dllmain.cpp）+ VS 工程 + 编译产物 build/
 Tools/build/         build_dll.py（编译/部署）、verify.py（验证）
 dist/common/         winmm.dll（ASI loader）、PG3Fix.ini（配置模板）
-Documents/           HOOK_NOTES.md（技术交接）
+Documents/           HOOK_NOTES.md（技术交接）、CD_ASSETS_AND_NOCD.md（exe 哈希/资产落地）、CD_ASSETS_SHA256.txt（资产校验清单）
 ```
 
 ## 构建
@@ -156,3 +156,14 @@ ShadowBrightness=0.4
 推荐玩法：使用自带免 CD 的 `PG3-1.1-crack.exe` + 本插件（默认配置）。
 `PG3-1.exe` 在本机必须用 32bpp 才能启动，而 32bpp 恰好会花屏，
 无法兼得。
+
+## 脱离虚拟光驱运行（已实测）
+
+光盘上的 `K:/DATA`、`K:/Video`、`K:/Music` 已复制到游戏根目录（45 个文件 /
+226 MB）。**卸载 K: 虚拟光驱后直接运行 `PG3-1.1-crack.exe`**，动画和音乐
+正常，无需任何 hook —— 无光驱时游戏原生就把 `Video\`、`Music\` 拼到 exe
+所在目录；只有检测到光驱才会改走 `K:\...` 绝对路径。
+
+exe 哈希指纹、为什么推荐 crack 版、资产逐文件 SHA256 校验清单，见
+[`Documents/CD_ASSETS_AND_NOCD.md`](Documents/CD_ASSETS_AND_NOCD.md) 与
+[`Documents/CD_ASSETS_SHA256.txt`](Documents/CD_ASSETS_SHA256.txt)。

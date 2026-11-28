@@ -598,3 +598,25 @@ OutlineStyle=-1
 
 **已知限制**：主菜单中央那几行大字不是上述两条路径绘制的，描边 hook
 覆盖不到；游戏其他界面的标签、版本号与浮雕标题已覆盖。
+
+---
+
+## 16. 免 CD、资源落地与 crack.exe 选择（2026-11-28 晚）
+
+完整文档见 [`CD_ASSETS_AND_NOCD.md`](CD_ASSETS_AND_NOCD.md)，逐文件校验清单见
+[`CD_ASSETS_SHA256.txt`](CD_ASSETS_SHA256.txt)。要点：
+
+1. **推荐使用 `PG3-1.1-crack.exe`**，MD5 `60c00d2b4ba6e009e83d0799f69ec50a`，
+   SHA256 `2d44d6b1a210e2fb11c53d57c6c1db28a57ee0b125368a2255b8a56abdb45331`，
+   475,136 字节。它与 `PG3-1.exe` 的唯一逻辑差异是 `0xBCDD` 的 `75`→`EB`；
+   两者都是 unSafedisc 脱壳产物，不是带壳原版。
+2. **"原始 1.1 打免 CD 仍崩"不是 exe 的锅**：9 份 dump 的崩溃点都在
+   `PG3Draw+0x6C34`（空 lpDD 调 `TestCooperativeLevel`），连当时的 crack 文件
+   也崩过同一地址。真正稳定靠的是 crack 的静态免 CD（消除 CD 错误分支）
+   **加上** PG3Fix 的 `ForceBPP` + `[Crash]` 兜底（消除渲染空指针）。
+3. **K 盘资产已复制到游戏根目录**（`DATA/` 32 个、`Video/` 8 个、`Music/` 5 个，
+   共 225.98 MB，MD5 校验一致），实测拔掉虚拟光驱后动画/音乐正常，**无需 hook**。
+   原理：无光驱时 `unk_472924`/`unk_472A28` 保持相对路径 `Video\`/`Music\`，
+   消费端自动拼上安装目录（exe 所在目录）；只有找到光驱才会改成 `K:\...` 绝对路径。
+4. 备选方案（若将来出现读不到的读取点）：直接改写 `0x472924`/`0x472A28`
+   为绝对路径，不必 hook `GetDriveTypeA` 或 `CreateFileA`。
