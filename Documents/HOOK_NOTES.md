@@ -108,7 +108,21 @@ python Tools/build/verify.py                     # 验证位数 + 特征码逻�
 
 ---
 
-## 6. 后续待办（来自调查记录 + 本次实测）
+## 6. 已修复的坑（v1 → v2）
+
+1. **`PatchIndex` 曾误写为 8**（8 是跳转偏移 `0x19`，正确是 7 = jnz 字节）。
+   `verify.py` 在部署前抓出并修正。
+2. **ini 十六进制解析错误**：`GetPrivateProfileIntW` 把 `ExpectedByte=75` 读成
+   十进制 75 = `0x4B`，把 `PatchByte=EB` 解析失败返回 0，导致日志显示
+   `4B -> 00` 且"字节不是预期的 4B，跳过"——patch 从未执行。
+   修复：新增 `ReadHexByte()` 用 `GetPrivateProfileStringW` + 十六进制解析。
+3. **日志丢行**：字节模式 FILE 上混用 `vfwprintf` 导致 `LogW` 的两行（dll 目录、
+   主程序路径）不落地。修复：`LogW` 先 `WideCharToMultiByte(CP_UTF8)` 再 `fwrite`。
+
+> 教训：验证脚本只测了"特征码命中 + 磁盘字节"，没测 ini 解析链路。
+> 实机日志才是最终判据。以后改配置读取逻辑要加对应的单元测试。
+
+## 7. 后续待办（来自调查记录 + 本次实测）
 
 - [ ] 实机运行 `PG3-1.exe` + 插件，确认不再黑屏、生成 `PG3Fix.log` 且日志显示 patch 成功。
 - [ ] 深挖 `0x4BCF8` 之后错误处理分支的真实崩溃原因（可选，IDA 跟进）。

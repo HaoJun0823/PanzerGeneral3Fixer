@@ -61,14 +61,53 @@ static void Log(const char* fmt, ...)
     fflush(g_log);                 // 崩溃也能留下最后的记录
 }
 
+// 宽字符日志：先转 UTF-8 再写，避免与字节模式 FILE 的 vfprintf 混用丢行
 static void LogW(const wchar_t* fmt, ...)
 {
     if (!g_log) return;
+    wchar_t buf[1024] = { 0 };
     va_list ap;
     va_start(ap, fmt);
-    vfwprintf(g_log, fmt, ap);
+    _vsnwprintf_s(buf, 1024, _TRUNCATE, fmt, ap);
     va_end(ap);
-    fflush(g_log);
+    char utf8[4096];
+    int n = WideCharToMultiByte(CP_UTF8, 0, buf, -1, utf8, sizeof(utf8), NULL, NULL);
+    if (n > 0) {
+        fwrite(utf8, 1, (size_t)(n - 1), g_log);   // 去掉结尾 NUL
+        fputc('\n', g_log);
+        fflush(g_log);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 特征码解析：把 "E8 ?? ?? ?? ?? ..." 转成 bytes[] + mask[]
+//   mask == 0xFF → 必须精确匹配；mask == 0 → 通配
+// ---------------------------------------------------------------------------
+static int HexNibble(wchar_t c)
+{
+    if (c >= L'0' && c <= L'9') return (int)(c - L'0');
+    if (c >= L'a' && c <= L'f') return (int)(c - L'a') + 10;
+    if (c >= L'A' && c <= L'F') return (int)(c - L'A') + 10;
+    return -1;
+}
+
+// 读 ini 里的十六进制字节（如 EB / 75 / 0xEB）。
+// ★ 不要用 GetPrivateProfileIntW：它把 "75" 当十进制 75=0x4B，
+//   "EB" 解析失败返回 0 —— 这正是 v1  patch 未生效的根因。
+static unsigned char ReadHexByte(const wchar_t* section, const wchar_t* key,
+                                 unsigned char fallback, const wchar_t* iniPath)
+{
+    wchar_t buf[64] = { 0 };
+    GetPrivateProfileStringW(section, key, L"", buf, 64, iniPath);
+    const wchar_t* s = buf;
+    if (s[0] == L'0' && (s[1] == L'x' || s[1] == L'X')) s += 2;
+    if (!s[0]) return fallback;
+    int hi = HexNibble(s[0]);
+    if (hi < 0) return fallback;
+    if (!s[1]) return (unsigned char)hi;             // 单个十六进制数字
+    int lo = HexNibble(s[1]);
+    if (lo < 0) return fallback;
+    return (unsigned char)((hi << 4) | lo);
 }
 
 // ---------------------------------------------------------------------------
@@ -84,21 +123,9 @@ static void LoadConfig(const wchar_t* iniPath)
     GetPrivateProfileStringW(L"NoCD", L"Pattern",
                              L"E8 ?? ?? ?? ?? 84 C0 ?? ?? 6A 01 56 57 53",
                              g_cfg.pattern, 512, iniPath);
-    g_cfg.patchIndex   = GetPrivateProfileIntW(L"NoCD", L"PatchIndex",   7,   iniPath);
-    g_cfg.patchByte    = (unsigned char)GetPrivateProfileIntW(L"NoCD", L"PatchByte", 0xEB, iniPath);
-    g_cfg.expectedByte = (unsigned char)GetPrivateProfileIntW(L"NoCD", L"ExpectedByte", 0x75, iniPath);
-}
-
-// ---------------------------------------------------------------------------
-// 特征码解析：把 "E8 ?? ?? ?? ?? ..." 转成 bytes[] + mask[]
-//   mask == 0xFF → 必须精确匹配；mask == 0 → 通配
-// ---------------------------------------------------------------------------
-static int HexNibble(wchar_t c)
-{
-    if (c >= L'0' && c <= L'9') return (int)(c - L'0');
-    if (c >= L'a' && c <= L'f') return (int)(c - L'a') + 10;
-    if (c >= L'A' && c <= L'F') return (int)(c - L'A') + 10;
-    return -1;
+    g_cfg.patchIndex   = GetPrivateProfileIntW(L"NoCD", L"PatchIndex", 7, iniPath);
+    g_cfg.patchByte    = ReadHexByte(L"NoCD", L"PatchByte",    0xEB, iniPath);
+    g_cfg.expectedByte = ReadHexByte(L"NoCD", L"ExpectedByte", 0x75, iniPath);
 }
 
 static BOOL ParsePattern(const wchar_t* s, unsigned char* bytes,
