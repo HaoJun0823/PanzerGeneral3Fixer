@@ -22,8 +22,10 @@
 
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <wchar.h>
 #include <string.h>
+#include <intrin.h>   // _ReturnAddress()，区分正文/阴影调用来源
 
 // ---------------------------------------------------------------------------
 // 配置：全部可由同目录 PG3Fix.ini 覆盖（这就是「控制面板」）
@@ -44,12 +46,12 @@ struct Cfg {
     unsigned char expectedByte = 0x75;  // 期望原字节：75 = jnz rel8；0 = 任意
 
     // ---- 渲染修复（PG3Rendr.dll）----
-    BOOL  forceBPP          = TRUE;  // 全屏请求色强制为 32（Win11 不支持 16 位 SetDisplayMode）
+    BOOL  forceBPP          = FALSE; // 默认保留游戏原生 16bpp：强制 32bpp 会让战场 D3D 画面花屏（白块/黑底）
     int   forcedBPP         = 32;
     int   fullscreenW       = 0;     // 独占全屏目标宽度；0 = 不改（保持游戏原始 800）
     int   fullscreenH       = 0;     // 独占全屏目标高度；0 = 不改
     // 窗口模式：0=独占全屏  1=无边框窗口  2=标准窗口（带边框/标题栏，居中）
-    int   windowMode        = 2;
+    int   windowMode        = 0;   // 默认独占全屏：窗口模式会让战场 UI/鼠标白块、地图黑底
     BOOL  borderlessWindowed = FALSE; // 由 windowMode==1 派生，保留给内部逻辑
     int   windowW           = 0;     // 窗口宽度；0 = 当前屏幕宽度
     int   windowH           = 0;     // 窗口高度；0 = 当前屏幕高度
@@ -58,8 +60,82 @@ struct Cfg {
     BOOL  overrideRenderSize = FALSE;// 是否把 cfg 渲染尺寸改成窗口尺寸（实测画面仍按 800x600，默认关）
     BOOL  skipClipCursor    = TRUE;  // 忽略 exe 的 ClipCursor(0,0,800,600) 鼠标锁定
     BOOL  logRendrErrors    = TRUE;  // 把 PG3Rendr 的 OutputDebugString 错误写进日志
+    // ---- 辅助字体修复（PG3Draw.dll）----
+    // 主紫色底边 bug 由 fixColorKey32 解决；这项只处理 ClearType
+    // 在字形边缘与洋红透明键混合产生的细紫边。
+    // 强制 CreateFontIndirectA 使用 NONANTIALIASED_QUALITY(3)。
+    BOOL  nonAntialiasedFont = TRUE;
+
+    // ---- 字体修改面板（[Font] 全局段）----
+    // 留空 / -1 / 1.0 表示保持游戏原样。全局段作为三个路径的默认值。
+    wchar_t fontName[64]  = L"";     // 字体名，如 "Microsoft YaHei"
+    double  fontSizeScale = 1.0;    // 字号缩放
+    int     fontBold      = -1;     // -1=保持 0=常规 1=粗体
+    int     fontItalic    = -1;
+    int     fontUnderline = -1;
+    int     fontStrikeOut = -1;
+    BOOL    nonAntialiasedFontGlobal = TRUE; // 见上方 nonAntialiasedFont
+
+    // ---- 三条绘制路径的独立配置 ----
+    // 游戏有三套文字类，字段布局与绘制方式都不同：
+    //   LabelClass::SetText    0x5A20  GDI     正文+0x88 阴影+0x90 开关+0x94
+    //   EditClass::Predraw     0x2FB0  GDI     正文+0x84 阴影+0x94 开关+0x98
+    //   EmbossLabelClass       0x3DF0  像素染色（不走 GDI，颜色是硬编码立即数）
+    // 每条路径都能独立覆盖颜色/阴影；-1 / 0xFFFFFFFF = 未设置，回退到全局段。
+    struct PathCfg {
+        COLORREF textColor    = 0xFFFFFFFF;  // 正文色；FFFFFFFF=继承全局
+        COLORREF shadowColor  = 0xFFFFFFFF;  // 阴影色；FFFFFFFF=继承全局
+        int      shadowEnabled = -1;          // -1=继承全局 0=关 1=开
+    } label, edit, emboss;
+
+    // 颜色用 RRGGBB 文本；0xFFFFFFFF = 保持游戏原色
+    COLORREF textColor    = 0xFFFFFFFF;
+    COLORREF shadowColor  = 0xFFFFFFFF;
+    BOOL     shadowEnabled = TRUE;
+    DWORD   labelSetTextRVA = 0x5A20; // PG3Draw!LabelClass::SetText
+    DWORD   editPredrawRVA  = 0x2FB0; // PG3Draw!EditClass::Predraw
+    DWORD   embossSetTextRVA = 0x3DF0;// PG3Draw!EmbossLabelClass::SetText
+    // 全覆盖文字颜色：hook GDI SetTextColor IAT。游戏有三套文字绘制类
+    // （LabelClass / EditClass / EmbossLabelClass），字段偏移各不相同，
+    // 但它们最终都调 SetTextColor。返回地址落在 sub_10004F20 内的是阴影。
+    BOOL    hookSetTextColor = TRUE;
+    DWORD   shadowDrawRVA    = 0x4F20; // PG3Draw!sub_10004F20（画阴影）
+    DWORD   shadowDrawSize   = 0x82;   // 该函数长度，用于判断返回地址范围
+    DWORD   embossDrawRVA    = 0x3C40; // PG3Draw!sub_10003C40（Emboss 画 mask）
+    DWORD   embossDrawSize   = 0xE0;   // 该函数长度
+    // Emboss 像素染色的 3 个 a2 浮点立即数地址（RVA），见 EmbossLabelClass::SetText
+    float   embossMainBright  = -1.0f; // -1=不改；0~1 = 主字亮度系数（原 0.5）
+    float   embossShadowBright= -1.0f; // -1=不改；0~1 = 阴影亮度系数（原 0.5 / 0.25）
+    DWORD   embossMainFloatRVA   = 0x4000; // push 3F000000h (0.5)
+    DWORD   embossSh1FloatRVA    = 0x4010; // push 3F000000h (0.5)
+    DWORD   embossSh2FloatRVA    = 0x4020; // push 3E800000h (0.25)
+
+    // 32bpp 下 color key 掩码修复：PG3Draw!sub_10002960 用 1<<bpp 算掩码，
+    // bpp=32 时 x86 移位计数按 32 取模 → 1<<0=1 → 掩码 0，洋红透明键失效。
+    BOOL  fixColorKey32     = TRUE;
+    DWORD colorKeyShiftRVA  = 0x2A0E;  // PG3Draw!sub_10002960 里的 shl ebx,cl
     DWORD rendrForceBppRVA  = 0xED560; // PG3Rendr!sub_100ED560（全屏模式检查/设置）
     DWORD rendrCreateRVA    = 0xF4F60; // PG3Rendr!sub_100F4F60（渲染器创建，a2+20 = 模式）
+
+    // ---- 崩溃保护（[Crash]）----
+    // PG3Rendr!sub_10032E20 = Terrain.cpp NiceBlit 的 BltFast 包装。
+    // 调用方普遍把 lpSrcRect(第 5 个栈参数) 传 NULL；现代 DirectDraw 对此
+    // 返回 DDERR_UNSUPPORTED(0x80004001)，而游戏的错误分支又无条件解引用
+    // 这个 NULL 指针（0x10032F2B mov edx,[ebx+8]）→ 0xC0000005。
+    // 修法：入口把 NULL 换成按源表面查询出的全表面矩形；错误分支再兜一层。
+    BOOL  fixNiceBlit       = TRUE;
+    BOOL  niceBlitEntryFix  = FALSE;   // 默认关闭：入口替换 NULL 矩形会让现代 DDraw 忽略透明键，导致战场黑底
+    BOOL  niceBlitCrashFix  = TRUE;    // 可单独关闭：错误分支兜底（排查花屏用）
+    DWORD niceBlitEntryRVA  = 0x32E20; // sub_10032E20 入口
+    DWORD niceBlitCrashRVA  = 0x32F2B; // 错误分支的解引用点
+
+    // PG3Draw!DrawDllMainClass::TestCooperativeLevel (0x6C30)：
+    // `mov eax,[ecx+10h]` 拿 lpDD，紧接着 `mov ecx,[eax]` 解引用。
+    // DirectDraw 创建失败时 lpDD 为空 → 0xC0000005（历史 8/9 份 dump）。
+    // ForceBPP 已消除触发条件，这里再加一层兜底：lpDD 为空时直接返回
+    // DDERR_SURFACELOST，不再解引用。
+    BOOL  fixTestCoop       = TRUE;
+    DWORD testCoopRVA       = 0x6C30;
 };
 
 static Cfg g_cfg;
@@ -148,6 +224,28 @@ static DWORD ReadHexDword(const wchar_t* section, const wchar_t* key,
     return v;
 }
 
+// 读 RRGGBB 颜色，转成 GDI COLORREF(0x00BBGGRR)。
+// 留空 / 非法 / 非 6 位返回 0xFFFFFFFF（= 保持游戏原色）。
+static COLORREF ReadIniColor(const wchar_t* section, const wchar_t* key,
+                             const wchar_t* iniPath)
+{
+    wchar_t buf[32] = { 0 };
+    GetPrivateProfileStringW(section, key, L"", buf, 32, iniPath);
+    const wchar_t* s = buf;
+    if (s[0] == L'0' && (s[1] == L'x' || s[1] == L'X')) s += 2;
+    if (!s[0]) return 0xFFFFFFFF;
+    DWORD v = 0;
+    int n = 0;
+    while (*s) {
+        int d = HexNibble(*s++);
+        if (d < 0) return 0xFFFFFFFF;
+        v = (v << 4) | (DWORD)d;
+        if (++n > 6) return 0xFFFFFFFF;
+    }
+    if (n != 6) return 0xFFFFFFFF;
+    return RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+}
+
 // ---------------------------------------------------------------------------
 // 读 ini（宽字符 API，兼容中文路径）
 // ---------------------------------------------------------------------------
@@ -165,12 +263,12 @@ static void LoadConfig(const wchar_t* iniPath)
     g_cfg.patchByte    = ReadHexByte(L"NoCD", L"PatchByte",    0xEB, iniPath);
     g_cfg.expectedByte = ReadHexByte(L"NoCD", L"ExpectedByte", 0x75, iniPath);
 
-    g_cfg.forceBPP           = GetPrivateProfileIntW(L"Render", L"ForceBPP",           1, iniPath) != 0;
+    g_cfg.forceBPP           = GetPrivateProfileIntW(L"Render", L"ForceBPP",           0, iniPath) != 0;
     g_cfg.forcedBPP          = GetPrivateProfileIntW(L"Render", L"ForcedBPP",          32, iniPath);
     g_cfg.fullscreenW        = GetPrivateProfileIntW(L"Render", L"FullscreenWidth",     0, iniPath);
     g_cfg.fullscreenH        = GetPrivateProfileIntW(L"Render", L"FullscreenHeight",    0, iniPath);
-    g_cfg.windowMode         = GetPrivateProfileIntW(L"Render", L"WindowMode", 2, iniPath);
-    if (g_cfg.windowMode < 0 || g_cfg.windowMode > 2) g_cfg.windowMode = 2;
+    g_cfg.windowMode         = GetPrivateProfileIntW(L"Render", L"WindowMode", 0, iniPath);
+    if (g_cfg.windowMode < 0 || g_cfg.windowMode > 2) g_cfg.windowMode = 0;
     g_cfg.borderlessWindowed = (g_cfg.windowMode == 1);
     g_cfg.windowW            = GetPrivateProfileIntW(L"Render", L"WindowWidth",  0, iniPath);
     g_cfg.windowH            = GetPrivateProfileIntW(L"Render", L"WindowHeight", 0, iniPath);
@@ -179,8 +277,72 @@ static void LoadConfig(const wchar_t* iniPath)
     g_cfg.overrideRenderSize = GetPrivateProfileIntW(L"Render", L"OverrideRenderSize", 1, iniPath) != 0;
     g_cfg.skipClipCursor     = GetPrivateProfileIntW(L"Render", L"SkipClipCursor",     1, iniPath) != 0;
     g_cfg.logRendrErrors     = GetPrivateProfileIntW(L"Render", L"LogRendrErrors",     1, iniPath) != 0;
+    g_cfg.nonAntialiasedFont = GetPrivateProfileIntW(L"Render", L"NonAntialiasedFont", 1, iniPath) != 0;
+
+    wchar_t buf[128] = { 0 };
+    GetPrivateProfileStringW(L"Font", L"FontName", L"", g_cfg.fontName, 64, iniPath);
+    GetPrivateProfileStringW(L"Font", L"FontSizeScale", L"1.0", buf, 128, iniPath);
+    g_cfg.fontSizeScale = _wtof(buf);
+    if (g_cfg.fontSizeScale <= 0.0 || g_cfg.fontSizeScale > 4.0)
+        g_cfg.fontSizeScale = 1.0;
+    g_cfg.fontBold      = GetPrivateProfileIntW(L"Font", L"FontBold",      -1, iniPath);
+    g_cfg.fontItalic    = GetPrivateProfileIntW(L"Font", L"FontItalic",    -1, iniPath);
+    g_cfg.fontUnderline = GetPrivateProfileIntW(L"Font", L"FontUnderline", -1, iniPath);
+    g_cfg.fontStrikeOut = GetPrivateProfileIntW(L"Font", L"FontStrikeOut", -1, iniPath);
+    if (g_cfg.fontBold < -1 || g_cfg.fontBold > 1) g_cfg.fontBold = -1;
+    if (g_cfg.fontItalic < -1 || g_cfg.fontItalic > 1) g_cfg.fontItalic = -1;
+    if (g_cfg.fontUnderline < -1 || g_cfg.fontUnderline > 1) g_cfg.fontUnderline = -1;
+    if (g_cfg.fontStrikeOut < -1 || g_cfg.fontStrikeOut > 1) g_cfg.fontStrikeOut = -1;
+    g_cfg.textColor     = ReadIniColor(L"Font", L"TextColor",   iniPath);
+    g_cfg.shadowColor   = ReadIniColor(L"Font", L"ShadowColor", iniPath);
+    g_cfg.shadowEnabled = GetPrivateProfileIntW(L"Font", L"ShadowEnabled", 1, iniPath) != 0;
+
+    // 三条路径各自的覆盖。未设置的值（FFFFFFFF / -1）在使用时回退到全局段。
+    g_cfg.label.textColor     = ReadIniColor(L"Font.Label", L"TextColor",   iniPath);
+    g_cfg.label.shadowColor   = ReadIniColor(L"Font.Label", L"ShadowColor", iniPath);
+    g_cfg.label.shadowEnabled = GetPrivateProfileIntW(L"Font.Label", L"ShadowEnabled", -1, iniPath);
+    g_cfg.edit.textColor      = ReadIniColor(L"Font.Edit",  L"TextColor",   iniPath);
+    g_cfg.edit.shadowColor    = ReadIniColor(L"Font.Edit",  L"ShadowColor", iniPath);
+    g_cfg.edit.shadowEnabled  = GetPrivateProfileIntW(L"Font.Edit",  L"ShadowEnabled", -1, iniPath);
+    // Emboss 路径颜色通过像素染色的亮度参数实现，同样支持独立覆盖
+    g_cfg.emboss.textColor    = ReadIniColor(L"Font.Emboss", L"TextColor",   iniPath);
+    g_cfg.emboss.shadowColor  = ReadIniColor(L"Font.Emboss", L"ShadowColor", iniPath);
+    g_cfg.emboss.shadowEnabled= GetPrivateProfileIntW(L"Font.Emboss", L"ShadowEnabled", -1, iniPath);
+    GetPrivateProfileStringW(L"Font.Emboss", L"MainBrightness", L"", buf, 128, iniPath);
+    if (buf[0]) {
+        double d = _wtof(buf);
+        if (d >= 0.0 && d <= 1.0) g_cfg.embossMainBright = (float)d;
+    }
+    GetPrivateProfileStringW(L"Font.Emboss", L"ShadowBrightness", L"", buf, 128, iniPath);
+    if (buf[0]) {
+        double d = _wtof(buf);
+        if (d >= 0.0 && d <= 1.0) g_cfg.embossShadowBright = (float)d;
+    }
+    g_cfg.embossMainFloatRVA = ReadHexDword(L"Font.Emboss", L"MainFloatRVA",  0x4000, iniPath);
+    g_cfg.embossSh1FloatRVA  = ReadHexDword(L"Font.Emboss", L"Shadow1FloatRVA",0x4010, iniPath);
+    g_cfg.embossSh2FloatRVA  = ReadHexDword(L"Font.Emboss", L"Shadow2FloatRVA",0x4020, iniPath);
+
+    g_cfg.labelSetTextRVA  = ReadHexDword(L"Font", L"LabelSetTextRVA",  0x5A20, iniPath);
+    g_cfg.editPredrawRVA   = ReadHexDword(L"Font", L"EditPredrawRVA",   0x2FB0, iniPath);
+    g_cfg.embossSetTextRVA = ReadHexDword(L"Font", L"EmbossSetTextRVA", 0x3DF0, iniPath);
+    g_cfg.hookSetTextColor = GetPrivateProfileIntW(L"Font", L"HookSetTextColor", 1, iniPath) != 0;
+    g_cfg.shadowDrawRVA    = ReadHexDword(L"Font", L"ShadowDrawRVA", 0x4F20, iniPath);
+    g_cfg.shadowDrawSize   = ReadHexDword(L"Font", L"ShadowDrawSize", 0x82, iniPath);
+    g_cfg.embossDrawRVA    = ReadHexDword(L"Font", L"EmbossDrawRVA", 0x3C40, iniPath);
+    g_cfg.embossDrawSize   = ReadHexDword(L"Font", L"EmbossDrawSize", 0xE0, iniPath);
+
+    g_cfg.fixColorKey32      = GetPrivateProfileIntW(L"Render", L"FixColorKey32",     1, iniPath) != 0;
+    g_cfg.colorKeyShiftRVA   = ReadHexDword(L"Render", L"ColorKeyShiftRVA", 0x2A0E, iniPath);
     g_cfg.rendrForceBppRVA   = ReadHexDword(L"Render", L"ForceBppRVA", 0xED560, iniPath);
     g_cfg.rendrCreateRVA     = ReadHexDword(L"Render", L"CreateRVA",   0xF4F60, iniPath);
+
+    g_cfg.fixNiceBlit       = GetPrivateProfileIntW(L"Crash", L"FixNiceBlit",      1, iniPath) != 0;
+    g_cfg.niceBlitEntryFix  = GetPrivateProfileIntW(L"Crash", L"NiceBlitEntryFix", 0, iniPath) != 0;
+    g_cfg.niceBlitCrashFix  = GetPrivateProfileIntW(L"Crash", L"NiceBlitCrashFix", g_cfg.fixNiceBlit, iniPath) != 0;
+    g_cfg.niceBlitEntryRVA  = ReadHexDword(L"Crash", L"NiceBlitEntryRVA", 0x32E20, iniPath);
+    g_cfg.niceBlitCrashRVA  = ReadHexDword(L"Crash", L"NiceBlitCrashRVA", 0x32F2B, iniPath);
+    g_cfg.fixTestCoop       = GetPrivateProfileIntW(L"Crash", L"FixTestCoop",      1, iniPath) != 0;
+    g_cfg.testCoopRVA       = ReadHexDword(L"Crash", L"TestCoopRVA",      0x6C30,  iniPath);
 }
 
 static BOOL ParsePattern(const wchar_t* s, unsigned char* bytes,
@@ -487,6 +649,674 @@ static FARPROC* FindImportIAT(HMODULE mod, const char* dll, const char* func)
     return NULL;
 }
 
+// ---------------------------------------------------------------------------
+// 字体修复：PG3Draw.dll 的 CreateFontIndirectA
+// ---------------------------------------------------------------------------
+// PG3Draw 的文字先画到 GDI 表面，再按洋红色（magenta）做 color key Blt。
+// 32bpp 下系统 ClearType/抗锯齿默认开启，字形边缘会和洋红背景混合，
+// 产生顽固的紫色底边。把 lfQuality 强制为 NONANTIALIASED_QUALITY(3)
+// 即可让文字像素只有前景色 / 透明键两种，Blt 后不再残留紫边。
+typedef HFONT (WINAPI *PFN_CreateFontIndirectA)(LOGFONTA* lf);
+
+static PFN_CreateFontIndirectA g_origCreateFontIndirectA = NULL;
+static BOOL g_drawHooksInstalled = FALSE;
+
+// 路径配置生效值：路径段显式设置 > 全局段 > 保持游戏原样
+static COLORREF PathTextColor(const Cfg::PathCfg& p)
+{
+    return p.textColor != 0xFFFFFFFF ? p.textColor : g_cfg.textColor;
+}
+static COLORREF PathShadowColor(const Cfg::PathCfg& p)
+{
+    return p.shadowColor != 0xFFFFFFFF ? p.shadowColor : g_cfg.shadowColor;
+}
+static BOOL PathShadowOn(const Cfg::PathCfg& p)
+{
+    if (p.shadowEnabled >= 0) return p.shadowEnabled != 0;
+    return g_cfg.shadowEnabled;
+}
+static BOOL PathActive(const Cfg::PathCfg& p)
+{
+    return p.textColor != 0xFFFFFFFF || p.shadowColor != 0xFFFFFFFF ||
+           p.shadowEnabled >= 0;
+}
+
+static BOOL FontOverridesActive()
+{
+    return g_cfg.fontName[0] != L'\0' || g_cfg.fontSizeScale != 1.0 ||
+           g_cfg.fontBold >= 0 || g_cfg.fontItalic >= 0 ||
+           g_cfg.fontUnderline >= 0 || g_cfg.fontStrikeOut >= 0 ||
+           g_cfg.textColor != 0xFFFFFFFF || g_cfg.shadowColor != 0xFFFFFFFF ||
+           !g_cfg.shadowEnabled ||
+           PathActive(g_cfg.label) || PathActive(g_cfg.edit) ||
+           PathActive(g_cfg.emboss) ||
+           g_cfg.embossMainBright >= 0.0f || g_cfg.embossShadowBright >= 0.0f;
+}
+
+static void ApplyFontOverrides(LOGFONTA* lf)
+{
+    if (!lf) return;
+
+    if (g_cfg.fontName[0] != L'\0') {
+        WideCharToMultiByte(CP_ACP, 0, g_cfg.fontName, -1,
+                            lf->lfFaceName, LF_FACESIZE, NULL, NULL);
+    }
+    if (g_cfg.fontSizeScale != 1.0) {
+        if (lf->lfHeight) {
+            double h = (double)lf->lfHeight * g_cfg.fontSizeScale;
+            lf->lfHeight = (int)(h + (h > 0 ? 0.5 : -0.5));
+        }
+        if (lf->lfWidth) {
+            lf->lfWidth = (int)((double)lf->lfWidth * g_cfg.fontSizeScale + 0.5);
+        }
+    }
+    if (g_cfg.fontBold >= 0)      lf->lfWeight     = g_cfg.fontBold ? FW_BOLD : FW_NORMAL;
+    if (g_cfg.fontItalic >= 0)    lf->lfItalic     = (BYTE)g_cfg.fontItalic;
+    if (g_cfg.fontUnderline >= 0) lf->lfUnderline  = (BYTE)g_cfg.fontUnderline;
+    if (g_cfg.fontStrikeOut >= 0) lf->lfStrikeOut  = (BYTE)g_cfg.fontStrikeOut;
+    if (g_cfg.nonAntialiasedFont) lf->lfQuality    = NONANTIALIASED_QUALITY;  // 3
+}
+
+static HFONT WINAPI HookedCreateFontIndirectA(LOGFONTA* lf)
+{
+    ApplyFontOverrides(lf);
+    if (!g_origCreateFontIndirectA) return NULL;
+    return g_origCreateFontIndirectA(lf);
+}
+
+// ---------------------------------------------------------------------------
+// 32bpp color key 修复：PG3Draw.dll!sub_10002960
+// ---------------------------------------------------------------------------
+// 原代码：
+//   mov ebx, 1
+//   shl ebx, cl          ; cl = 表面色深
+//   dec ebx              ; 得到 (1<<bpp)-1 掩码
+// x86 的 shl 只取 cl 低 5 位，bpp=32 时等价于 shl 0 → 掩码 0，
+// 于是 SetColorKey(0) 永远匹配不上洋红背景，文字/菜单底部漏出紫色。
+// 这里在 bpp>=32 时把掩码直接设成 0（dec 后 = 0xFFFFFFFF）。
+// 原指令序列（相对函数入口）：
+//   0x2A0E: D3 E3          shl  ebx, cl
+//   0x2A10: 8B 4C 24 38    mov  ecx, [esp+38h]
+//   0x2A14: ...            （我们跳回这里继续）
+static BYTE* g_colorKeyBack = NULL;
+static BOOL  g_colorKeyFixInstalled = FALSE;
+
+__declspec(naked) static void DetourColorKeyShift()
+{
+    __asm {
+        cmp cl, 32
+        jae short use_full_mask
+        shl ebx, cl
+        jmp short continue_orig
+use_full_mask:
+        xor ebx, ebx              // dec ebx 后得到 0xFFFFFFFF
+continue_orig:
+        mov ecx, dword ptr [esp+38h]   // 补回被 5 字节 hook 覆盖的指令
+        jmp dword ptr [g_colorKeyBack]
+    }
+}
+
+static void InstallColorKeyFix(HMODULE draw)
+{
+    if (g_colorKeyFixInstalled) return;
+    g_colorKeyFixInstalled = TRUE;
+
+    if (!g_cfg.fixColorKey32) {
+        Log("FixColorKey32=0，跳过 color key 修复\n");
+        return;
+    }
+
+    BYTE* target = (BYTE*)draw + g_cfg.colorKeyShiftRVA;
+    // 校验原字节，防止 DLL 版本变化后 patch 到错误位置
+    static const BYTE expect[5] = { 0xD3, 0xE3, 0x8B, 0x4C, 0x24 };
+    if (memcmp(target, expect, 5) != 0) {
+        Log("!! ColorKeyShiftRVA=0x%X 处字节不是 D3 E3 8B 4C 24，跳过\n",
+            g_cfg.colorKeyShiftRVA);
+        return;
+    }
+
+    g_colorKeyBack = target + 6;   // 0x2A14，mov ecx 之后的地址
+    DWORD oldProt = 0;
+    if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        Log("!! ColorKey hook VirtualProtect 失败 err=%lu\n", GetLastError());
+        return;
+    }
+    *target = 0xE9;                                  // jmp rel32
+    DWORD rel = (DWORD)((BYTE*)DetourColorKeyShift - (target + 5));
+    memcpy(target + 1, &rel, 4);
+    FlushInstructionCache(GetCurrentProcess(), target, 5);
+    VirtualProtect(target, 5, oldProt, &oldProt);
+    Log("✓ ColorKey32 hook 已装：RVA=0x%X (shl ebx,cl -> bpp>=32 全掩码)\n",
+        g_cfg.colorKeyShiftRVA);
+}
+
+// ---------------------------------------------------------------------------
+// 文字颜色 / 阴影：PG3Draw.dll!LabelClass::SetText
+// ---------------------------------------------------------------------------
+// LabelClass 对象布局（IDA 0x10005A20 确认）：
+//   +0x88 正文 COLORREF       （MakeLabel 的 a11）
+//   +0x90 阴影 COLORREF       （MakeLabel 的 a13，传给 sub_10004F20）
+//   +0x94 阴影开关 BYTE       （为 0 时跳过 4 方向 TextOut）
+// 老 BUG：ClearType 会把阴影色与洋红透明键混合成粉色。这里直接覆盖颜色，
+// 即使以后关掉非抗锯齿也不会再出现粉色阴影。
+static BYTE* g_setTextBack = NULL;
+static BOOL  g_setTextHookInstalled = FALSE;
+
+static void __cdecl OnLabelSetText(void* self)
+{
+    if (!self) return;
+    BYTE* p = (BYTE*)self;
+    if (!PathActive(g_cfg.label) &&
+        g_cfg.textColor == 0xFFFFFFFF && g_cfg.shadowColor == 0xFFFFFFFF &&
+        g_cfg.shadowEnabled) return;
+    COLORREF tc = PathTextColor(g_cfg.label);
+    COLORREF sc = PathShadowColor(g_cfg.label);
+    if (tc != 0xFFFFFFFF) *(COLORREF*)(p + 0x88) = tc;
+    if (sc != 0xFFFFFFFF) *(COLORREF*)(p + 0x90) = sc;
+    if (!PathShadowOn(g_cfg.label)) *(BYTE*)(p + 0x94) = 0;
+}
+
+__declspec(naked) static void DetourLabelSetText()
+{
+    __asm {
+        pushad
+        pushfd
+        push ecx
+        call OnLabelSetText
+        add esp, 4
+        popfd
+        popad
+        // 补回被 5 字节 hook 覆盖的 6 字节原指令
+        sub esp, 10h
+        push ebx
+        mov ebx, ecx
+        jmp dword ptr [g_setTextBack]
+    }
+}
+
+static void InstallLabelSetTextHook(HMODULE draw)
+{
+    if (g_setTextHookInstalled) return;
+    g_setTextHookInstalled = TRUE;
+
+    if (!FontOverridesActive()) return;   // 没有任何颜色/阴影覆盖，不必 hook
+
+    BYTE* target = (BYTE*)draw + g_cfg.labelSetTextRVA;
+    static const BYTE expect[6] = { 0x83, 0xEC, 0x10, 0x53, 0x8B, 0xD9 };
+    if (memcmp(target, expect, 6) != 0) {
+        Log("!! LabelSetTextRVA=0x%X 处字节不匹配，跳过颜色/阴影 hook\n",
+            g_cfg.labelSetTextRVA);
+        return;
+    }
+
+    g_setTextBack = target + 6;
+    DWORD oldProt = 0;
+    if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        Log("!! LabelSetText hook VirtualProtect 失败 err=%lu\n", GetLastError());
+        return;
+    }
+    *target = 0xE9;
+    DWORD rel = (DWORD)((BYTE*)DetourLabelSetText - (target + 5));
+    memcpy(target + 1, &rel, 4);
+    FlushInstructionCache(GetCurrentProcess(), target, 5);
+    VirtualProtect(target, 5, oldProt, &oldProt);
+    Log("✓ [Label] LabelClass::SetText hook 已装：RVA=0x%X\n", g_cfg.labelSetTextRVA);
+}
+
+// ---------------------------------------------------------------------------
+// [Edit] EditClass::Predraw — 战役描述正文等
+// ---------------------------------------------------------------------------
+// IDA 0x10002FB0 确认对象布局：
+//   +0x84 正文 COLORREF   （this+33 dword）
+//   +0x94 阴影 COLORREF   （this+37 dword，传给 sub_10004F20）
+//   +0x98 阴影开关 BYTE   （byte 152）
+// 入口 6 字节：83 EC 14 53 55 56 (sub esp,14h; push ebx; push ebp; push esi)
+static BYTE* g_editPredrawBack = NULL;
+static BOOL  g_editHookInstalled = FALSE;
+
+static void __cdecl OnEditPredraw(void* self)
+{
+    if (!self) return;
+    BYTE* p = (BYTE*)self;
+    COLORREF tc = PathTextColor(g_cfg.edit);
+    COLORREF sc = PathShadowColor(g_cfg.edit);
+    if (tc != 0xFFFFFFFF) *(COLORREF*)(p + 0x84) = tc;
+    if (sc != 0xFFFFFFFF) *(COLORREF*)(p + 0x94) = sc;
+    if (!PathShadowOn(g_cfg.edit)) *(BYTE*)(p + 0x98) = 0;
+}
+
+__declspec(naked) static void DetourEditPredraw()
+{
+    __asm {
+        pushad
+        pushfd
+        push ecx
+        call OnEditPredraw
+        add esp, 4
+        popfd
+        popad
+        // 补回被 hook 覆盖的 6 字节原指令
+        sub esp, 14h
+        push ebx
+        push ebp
+        push esi
+        jmp dword ptr [g_editPredrawBack]
+    }
+}
+
+static void InstallEditPredrawHook(HMODULE draw)
+{
+    if (g_editHookInstalled) return;
+    g_editHookInstalled = TRUE;
+
+    // 只有 edit 路径或全局段有颜色覆盖时才装
+    if (!PathActive(g_cfg.edit) &&
+        g_cfg.textColor == 0xFFFFFFFF && g_cfg.shadowColor == 0xFFFFFFFF &&
+        g_cfg.shadowEnabled) return;
+
+    BYTE* target = (BYTE*)draw + g_cfg.editPredrawRVA;
+    static const BYTE expect[6] = { 0x83, 0xEC, 0x14, 0x53, 0x55, 0x56 };
+    if (memcmp(target, expect, 6) != 0) {
+        Log("!! EditPredrawRVA=0x%X 处字节不匹配，跳过 [Edit] hook\n",
+            g_cfg.editPredrawRVA);
+        return;
+    }
+
+    g_editPredrawBack = target + 6;
+    DWORD oldProt = 0;
+    if (!VirtualProtect(target, 6, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        Log("!! EditPredraw hook VirtualProtect 失败 err=%lu\n", GetLastError());
+        return;
+    }
+    *target = 0xE9;
+    DWORD rel = (DWORD)((BYTE*)DetourEditPredraw - (target + 5));
+    memcpy(target + 1, &rel, 4);
+    FlushInstructionCache(GetCurrentProcess(), target, 6);
+    VirtualProtect(target, 6, oldProt, &oldProt);
+    Log("✓ [Edit] EditClass::Predraw hook 已装：RVA=0x%X\n", g_cfg.editPredrawRVA);
+}
+
+// ---------------------------------------------------------------------------
+// 全覆盖文字颜色：hook PG3Draw.dll 的 GDI SetTextColor 导入
+// ---------------------------------------------------------------------------
+// 游戏有三套文字类，各自字段偏移不同：
+//   LabelClass::SetText   (0x5A20)  正文=+0x88 阴影=+0x90 开关=+0x94
+//   EditClass::Predraw    (0x2FB0)  正文=+0x84 阴影=+0x94 开关=+0x98
+//   EmbossLabelClass      (0x3DF0)  不走 GDI，颜色是立即数（见下）
+// 前两者最终都调用 gdi32!SetTextColor。直接 hook 导入表即可一次覆盖所有
+// GDI 文字，不必逐个 hook 对象字段。
+//
+// 区分正文/阴影：阴影由 sub_10004F20 绘制，它内部调用 SetTextColor。
+// 用 _ReturnAddress() 判断调用是否来自该函数地址范围。
+typedef COLORREF (WINAPI *PFN_SetTextColor)(HDC, COLORREF);
+static PFN_SetTextColor g_origSetTextColor = NULL;
+static DWORD g_drawBase = 0;   // PG3Draw.dll 基址，hook 安装时缓存
+
+static COLORREF WINAPI HookedSetTextColor(HDC hdc, COLORREF color)
+{
+    if (!g_origSetTextColor) return color;
+
+    // 调用方返回地址（PG3Draw.dll 内 call 之后的那条指令）
+    DWORD ret = (DWORD)_ReturnAddress();
+    DWORD base = g_drawBase;
+    if (!base) return g_origSetTextColor(hdc, color);
+    DWORD rva = ret - base;
+
+    // Emboss 工作表面 sub_10003C40 里 SetTextColor(0xFF00FF) 是画 mask 用的
+    // color key，绝不能覆盖，否则浮雕字的透明键会坏。
+    if (rva >= g_cfg.embossDrawRVA &&
+        rva < g_cfg.embossDrawRVA + g_cfg.embossDrawSize)
+        return g_origSetTextColor(hdc, color);
+
+    // 阴影由 sub_10004F20 绘制，其颜色来自对象字段（+0x90/+0x94），
+    // 已被 Label/Edit 对象级 hook 改写；这里放行，避免统一覆盖。
+    if (rva >= g_cfg.shadowDrawRVA &&
+        rva < g_cfg.shadowDrawRVA + g_cfg.shadowDrawSize)
+        return g_origSetTextColor(hdc, color);
+
+    // 正文：按调用来源分派到对应路径配置
+    const Cfg::PathCfg* pc = NULL;
+    if (rva >= g_cfg.labelSetTextRVA && rva < g_cfg.labelSetTextRVA + 0x200)
+        pc = &g_cfg.label;
+    else if (rva >= g_cfg.editPredrawRVA && rva < g_cfg.editPredrawRVA + 0x400)
+        pc = &g_cfg.edit;
+
+    COLORREF want = pc ? PathTextColor(*pc) : g_cfg.textColor;
+    if (want != 0xFFFFFFFF) color = want;
+    return g_origSetTextColor(hdc, color);
+}
+
+static void InstallSetTextColorHook(HMODULE draw)
+{
+    if (!g_cfg.hookSetTextColor) {
+        Log("HookSetTextColor=0，跳过 SetTextColor 全覆盖 hook\n");
+        return;
+    }
+    if (!FontOverridesActive()) {
+        Log("字体覆盖全部关闭，跳过 SetTextColor hook\n");
+        return;
+    }
+
+    FARPROC* iat = FindImportIAT(draw, "gdi32.dll", "SetTextColor");
+    if (!iat) {
+        Log("!! 找不到 PG3Draw 的 SetTextColor IAT\n");
+        return;
+    }
+    g_drawBase = (DWORD)draw;
+    g_origSetTextColor = (PFN_SetTextColor)*iat;
+    DWORD oldProt = 0;
+    if (!VirtualProtect(iat, sizeof(FARPROC), PAGE_READWRITE, &oldProt)) {
+        Log("!! SetTextColor hook VirtualProtect 失败 err=%lu\n", GetLastError());
+        return;
+    }
+    *iat = (FARPROC)HookedSetTextColor;
+    FlushInstructionCache(GetCurrentProcess(), iat, sizeof(FARPROC));
+    VirtualProtect(iat, sizeof(FARPROC), oldProt, &oldProt);
+    Log("✓ SetTextColor IAT 已装 @ %p：按返回地址分派 Label/Edit，放行阴影/Emboss mask\n", iat);
+}
+
+// ---------------------------------------------------------------------------
+// [Emboss] EmbossLabelClass — 像素染色浮雕字
+// ---------------------------------------------------------------------------
+// 颜色不是 COLORREF，而是 sub_10002480(surface, a2_float, color_key) 的
+// 亮度系数 a2。三个调用的 a2 是硬编码 push 立即数：
+//   0x4000: 0.5  主字亮度
+//   0x4010: 0.5  阴影方向1
+//   0x4020: 0.25 阴影方向2
+// 通过 patch 这 4 字节立即数实现每条路径独立的亮度调节（不改 color key）。
+static BOOL g_embossPatchInstalled = FALSE;
+
+static BOOL PatchFloatImm(HMODULE draw, DWORD rva, float value, const char* name)
+{
+    BYTE* p = (BYTE*)draw + rva;
+    if (p[0] != 0x68) {   // 68 xx xx xx xx = push imm32
+        Log("!! [Emboss] %s RVA=0x%X 首字节=%02X 不是 push，跳过\n",
+            name, rva, p[0]);
+        return FALSE;
+    }
+    DWORD imm = 0;
+    memcpy(&imm, &value, 4);
+    DWORD oldProt = 0;
+    if (!VirtualProtect(p + 1, 4, PAGE_READWRITE, &oldProt)) {
+        Log("!! [Emboss] %s VirtualProtect 失败 err=%lu\n", name, GetLastError());
+        return FALSE;
+    }
+    memcpy(p + 1, &imm, 4);
+    FlushInstructionCache(GetCurrentProcess(), p + 1, 4);
+    VirtualProtect(p + 1, 4, oldProt, &oldProt);
+    Log("✓ [Emboss] %s RVA=0x%X -> %.2f\n", name, rva, value);
+    return TRUE;
+}
+
+static void InstallEmbossHooks(HMODULE draw)
+{
+    if (g_embossPatchInstalled) return;
+    g_embossPatchInstalled = TRUE;
+
+    if (g_cfg.embossMainBright < 0.0f && g_cfg.embossShadowBright < 0.0f) {
+        Log("[Emboss] MainBrightness/ShadowBrightness 未设置，保持原样\n");
+        return;
+    }
+    if (g_cfg.embossMainBright >= 0.0f)
+        PatchFloatImm(draw, g_cfg.embossMainFloatRVA,
+                      g_cfg.embossMainBright, "MainBrightness");
+    if (g_cfg.embossShadowBright >= 0.0f) {
+        PatchFloatImm(draw, g_cfg.embossSh1FloatRVA,
+                      g_cfg.embossShadowBright, "Shadow1Brightness");
+        PatchFloatImm(draw, g_cfg.embossSh2FloatRVA,
+                      g_cfg.embossShadowBright, "Shadow2Brightness");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TestCooperativeLevel 空 lpDD 兜底（PG3Draw.dll）
+// ---------------------------------------------------------------------------
+// 函数本体（0x10006C30）：
+//   mov eax,[ecx+10h]   ; lpDD
+//   push eax
+//   mov ecx,[eax]       ; ← lpDD 为空时在此崩溃（历史 8/9 份 dump）
+//   call [ecx+68h]
+//   retn
+// 在 0x10006C34 处（mov ecx,[eax] 起 5 字节）装 hook：
+//   lpDD==0 → 返回 DDERR_SURFACELOST(0x887601C2)，不再解引用；
+//   否则走 trampoline 执行原 5 字节并跳回 0x10006C39。
+// 注意栈：进入 hook 时 [esp]=lpDD（push eax 的结果），[esp+4]=返回地址。
+// 走兜底分支要先 add esp,4 弹掉这个 push，retn 才能正确返回。
+// ---------------------------------------------------------------------------
+static InlineHook g_hookTestCoop;
+static void* g_trampTestCoop = NULL;
+static volatile LONG g_testCoopGuarded = 0;
+
+__declspec(naked) static void DetourTestCoop()
+{
+    __asm {
+        test    eax, eax
+        jnz     short go_orig
+        add     esp, 4                 ; 弹掉 push eax
+        mov     eax, 887601C2h         ; DDERR_SURFACELOST
+        retn
+go_orig:
+        jmp     dword ptr [g_trampTestCoop]
+    }
+}
+
+static void InstallTestCoopHook(HMODULE draw)
+{
+    if (!g_cfg.fixTestCoop) {
+        Log("FixTestCoop=0，跳过 TestCooperativeLevel 兜底\n");
+        return;
+    }
+    static const BYTE expected[5] = { 0x8B,0x08,0xFF,0x51,0x68 };
+    BYTE* target = (BYTE*)draw + g_cfg.testCoopRVA + 4;   // 0x6C34 (mov ecx,[eax])
+    if (memcmp(target, expected, sizeof(expected)) != 0) {
+        Log("!! TestCoop hook 字节校验失败(%02X %02X %02X)，跳过\n",
+            target[0], target[1], target[2]);
+        return;
+    }
+    g_trampTestCoop = g_hookTestCoop.tramp;
+    if (InstallInlineHook(&g_hookTestCoop, target,
+                          (void*)DetourTestCoop, 5)) {
+        Log("✓ TestCoop 兜底 hook 已装：RVA=0x%X (lpDD=NULL -> DDERR_SURFACELOST)\n",
+            g_cfg.testCoopRVA + 4);
+    } else {
+        Log("!! TestCoop hook 安装失败\n");
+    }
+}
+
+static void InstallDrawHooks()
+{
+    if (g_drawHooksInstalled) return;
+    g_drawHooksInstalled = TRUE;                 // 只尝试一次
+
+    HMODULE draw = GetModuleHandleW(L"PG3Draw.dll");
+    if (!draw) {
+        Log("!! PG3Draw.dll 未加载，Draw hook 跳过\n");
+        return;
+    }
+    LogW(L"PG3Draw.dll @ %p\n", draw);
+
+    if (g_cfg.nonAntialiasedFont || FontOverridesActive()) {
+        FARPROC* iat = FindImportIAT(draw, "gdi32.dll", "CreateFontIndirectA");
+        if (!iat) {
+            Log("!! 找不到 PG3Draw 的 CreateFontIndirectA IAT\n");
+        } else {
+            g_origCreateFontIndirectA = (PFN_CreateFontIndirectA)*iat;
+            DWORD oldProt = 0;
+            if (VirtualProtect(iat, sizeof(FARPROC), PAGE_READWRITE, &oldProt)) {
+                *iat = (FARPROC)HookedCreateFontIndirectA;
+                FlushInstructionCache(GetCurrentProcess(), iat, sizeof(FARPROC));
+                VirtualProtect(iat, sizeof(FARPROC), oldProt, &oldProt);
+                Log("✓ 字体 hook 已装：CreateFontIndirectA IAT @ %p (name/size/style/AA)\n", iat);
+            } else {
+                Log("!! 字体 hook VirtualProtect 失败 err=%lu\n", GetLastError());
+            }
+        }
+    } else {
+        Log("字体覆盖全部关闭，跳过 CreateFontIndirectA hook\n");
+    }
+
+    InstallLabelSetTextHook(draw);
+    InstallEditPredrawHook(draw);
+    InstallSetTextColorHook(draw);
+    InstallEmbossHooks(draw);
+    InstallColorKeyFix(draw);
+    InstallTestCoopHook(draw);
+}
+
+// ---------------------------------------------------------------------------
+// NiceBlit 空矩形崩溃保护（PG3Rendr.dll）
+// ---------------------------------------------------------------------------
+// 崩溃链（由 PG3-1.exe.28864.dmp + IDA 还原）：
+//   sub_10032E20 = Terrain.cpp NiceBlit，用 IDirectDrawSurface4::BltFast 贴图。
+//   调用方（sub_10032157 / sub_10032980 等）一律把 lpSrcRect(第 5 个栈参数)
+//   传 NULL。现代 DirectDraw 不接受 NULL 源矩形，返回 DDERR_UNSUPPORTED
+//   (0x80004001)。游戏错误分支 0x10032F1C 打完日志后掉进 0x10032F2B：
+//       mov edx,[ebx+8]   ; ebx = NULL → 访问 0x8 → 0xC0000005
+//   然后才用 Blt 重试。NULL 矩形是游戏自身的 BUG，不是我们的 hook 引入的。
+//
+// 修法两层：
+//   1) 入口 hook：arg5==NULL 时换成按源表面查询出来的「整张表面」矩形，
+//      让 BltFast 正常成功（语义上 NULL 本来就等于整张表面）。
+//   2) 0x10032F2B 兜底 hook：万一仍有路径带着 NULL 走到错误分支，
+//      把 ebx 换成合法矩形再执行原指令，保证不再解引用空指针。
+// ---------------------------------------------------------------------------
+static InlineHook g_hookNiceBlitEntry;
+static InlineHook g_hookNiceBlitCrash;
+static void* g_trampNiceBlitEntry = NULL;
+static void* g_trampNiceBlitCrash = NULL;
+static RECT   g_niceBlitRect = { 0, 0, 800, 600 };
+static volatile LONG g_niceBlitFixed = 0;
+
+// IDirectDrawSurface4::GetSurfaceDesc = vtable[22] (byte 0x58)
+// DDSURFACEDESC2 布局：dwSize@0 dwFlags@4 dwHeight@8 dwWidth@0xC
+extern "C" RECT* __stdcall NiceBlitFullRect(void* surface)
+{
+    g_niceBlitRect.left = 0;
+    g_niceBlitRect.top = 0;
+    g_niceBlitRect.right = 800;
+    g_niceBlitRect.bottom = 600;
+
+    if (surface) {
+        void** vtbl = *(void***)surface;
+        if (vtbl) {
+            typedef LONG (WINAPI *PFN_GetSurfaceDesc)(void*, void*);
+            PFN_GetSurfaceDesc getDesc = (PFN_GetSurfaceDesc)vtbl[22];
+            unsigned char desc[0x80] = { 0 };
+            *(DWORD*)desc = 0x7C;                 // DDSURFACEDESC2.dwSize
+            __try {
+                if (getDesc(surface, desc) >= 0) {
+                    DWORD w = *(DWORD*)(desc + 0x0C);
+                    DWORD h = *(DWORD*)(desc + 0x08);
+                    if (w > 0 && h > 0 && w < 0x8000 && h < 0x8000) {
+                        g_niceBlitRect.right = (LONG)w;
+                        g_niceBlitRect.bottom = (LONG)h;
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                // 表面已失效：保留 800x600 兜底矩形
+            }
+        }
+    }
+
+    if (g_niceBlitFixed < 8) {
+        LONG n = InterlockedIncrement(&g_niceBlitFixed);
+        Log("[NiceBlit] 第 %ld 次：NULL 源矩形 -> 合成 %ldx%ld\n",
+            n, g_niceBlitRect.right, g_niceBlitRect.bottom);
+    }
+    return &g_niceBlitRect;
+}
+
+// 入口现场：[esp]=ret, +4=arg1(dest), +10=arg4(src surface), +14=arg5(rect)
+__declspec(naked) static void DetourNiceBlitEntry()
+{
+    __asm {
+        cmp     dword ptr [esp+14h], 0
+        jne     short go_orig
+        push    eax
+        push    ecx
+        push    edx
+        mov     eax, [esp+1Ch]              ; 原 [esp+10h] = 源表面
+        push    eax
+        call    NiceBlitFullRect            ; stdcall, eax = RECT*
+        mov     [esp+20h], eax              ; 写回 arg5 槽位（原 [esp+14h]）
+        pop     edx
+        pop     ecx
+        pop     eax
+go_orig:
+        jmp     dword ptr [g_trampNiceBlitEntry]
+    }
+}
+
+// 错误分支现场：ebx = NULL 矩形，ebp = 源表面
+__declspec(naked) static void DetourNiceBlitCrash()
+{
+    __asm {
+        test    ebx, ebx
+        jne     short go_orig
+        push    eax
+        push    ecx
+        push    edx
+        push    ebp
+        call    NiceBlitFullRect            ; stdcall, eax = RECT*
+        mov     ebx, eax
+        pop     edx
+        pop     ecx
+        pop     eax
+go_orig:
+        jmp     dword ptr [g_trampNiceBlitCrash]
+    }
+}
+
+static void InstallNiceBlitHooks(HMODULE rendr)
+{
+    if (!g_cfg.fixNiceBlit) {
+        Log("FixNiceBlit=0，跳过 NiceBlit 崩溃保护\n");
+        return;
+    }
+
+    static const BYTE entryExpected[7] = { 0x83,0xEC,0x14,0x8B,0x4C,0x24,0x2C };
+    static const BYTE crashExpected[5] = { 0x8B,0x53,0x08,0x8B,0x33 };
+    BYTE* base   = (BYTE*)rendr;
+    BYTE* entry  = base + g_cfg.niceBlitEntryRVA;
+    BYTE* crash  = base + g_cfg.niceBlitCrashRVA;
+
+    if (g_cfg.niceBlitEntryFix) {
+        if (memcmp(entry, entryExpected, sizeof(entryExpected)) != 0) {
+            Log("!! NiceBlit 入口字节校验失败(%02X %02X %02X)，跳过，RVA 可能变了\n",
+                entry[0], entry[1], entry[2]);
+        } else {
+            g_trampNiceBlitEntry = g_hookNiceBlitEntry.tramp;
+            if (InstallInlineHook(&g_hookNiceBlitEntry, entry,
+                                  (void*)DetourNiceBlitEntry, 7)) {
+                Log("✓ NiceBlit 入口 hook 已装：RVA=0x%X (NULL 源矩形 -> 全表面 RECT)\n",
+                    g_cfg.niceBlitEntryRVA);
+            } else {
+                Log("!! NiceBlit 入口 hook 安装失败\n");
+            }
+        }
+    } else {
+        Log("NiceBlitEntryFix=0，跳过入口 hook\n");
+    }
+
+    if (g_cfg.niceBlitCrashFix) {
+        if (memcmp(crash, crashExpected, sizeof(crashExpected)) != 0) {
+            Log("!! NiceBlit 崩溃点字节校验失败(%02X %02X %02X)，跳过，RVA 可能变了\n",
+                crash[0], crash[1], crash[2]);
+        } else {
+            g_trampNiceBlitCrash = g_hookNiceBlitCrash.tramp;
+            if (InstallInlineHook(&g_hookNiceBlitCrash, crash,
+                                  (void*)DetourNiceBlitCrash, 5)) {
+                Log("✓ NiceBlit 崩溃点兜底 hook 已装：RVA=0x%X\n",
+                    g_cfg.niceBlitCrashRVA);
+            } else {
+                Log("!! NiceBlit 崩溃点 hook 安装失败\n");
+            }
+        }
+    } else {
+        Log("NiceBlitCrashFix=0，跳过崩溃点兜底 hook\n");
+    }
+}
+
 static void InstallRenderHooks()
 {
     if (g_renderHooksInstalled) return;
@@ -529,6 +1359,8 @@ static void InstallRenderHooks()
         }
     }
 
+    InstallNiceBlitHooks(rendr);
+
     if (g_cfg.logRendrErrors) {
         FARPROC* iat = FindImportIAT(rendr, "kernel32.dll", "OutputDebugStringA");
         if (iat) {
@@ -562,17 +1394,26 @@ static void InstallRenderHooks()
     }
 }
 
-// ASI 加载时 PG3Rendr.dll 可能还没就绪，开一个线程轮询安装
+// ASI 加载时 PG3Rendr.dll / PG3Draw.dll 可能还没就绪，开一个线程轮询安装
 static DWORD WINAPI RenderInitThread(LPVOID /*param*/)
 {
+    BOOL drawDone  = !(g_cfg.nonAntialiasedFont || FontOverridesActive() ||
+                       g_cfg.fixColorKey32 || g_cfg.fixTestCoop);
+    BOOL rendrDone = FALSE;
     for (int i = 0; i < 600; i++) {              // 最多等 30 秒
-        if (GetModuleHandleW(L"PG3Rendr.dll")) {
-            InstallRenderHooks();
-            return 0;
+        if (!drawDone && GetModuleHandleW(L"PG3Draw.dll")) {
+            InstallDrawHooks();
+            drawDone = TRUE;
         }
+        if (!rendrDone && GetModuleHandleW(L"PG3Rendr.dll")) {
+            InstallRenderHooks();
+            rendrDone = TRUE;
+        }
+        if (drawDone && rendrDone) return 0;
         Sleep(50);
     }
-    Log("!! 等待 PG3Rendr.dll 超时\n");
+    if (!drawDone)  Log("!! 等待 PG3Draw.dll 超时\n");
+    if (!rendrDone) Log("!! 等待 PG3Rendr.dll 超时\n");
     return 0;
 }
 
@@ -593,10 +1434,12 @@ static LONG CALLBACK VectoredHandler(PEXCEPTION_POINTERS info)
                        (LPCSTR)addr, &mod);
     char modPath[MAX_PATH] = { 0 };
     if (mod) GetModuleFileNameA(mod, modPath, MAX_PATH);
-    Log("!! 异常 0x%08X @ %p 模块=%s RVA=0x%X 访问=%lu\n",
+    // ExceptionInformation[0]=0 读 / 1 写 / 8 执行；[1] 才是被访问的地址
+    Log("!! 异常 0x%08X @ %p 模块=%s RVA=0x%X 类型=%lu 访问地址=0x%08X\n",
         code, addr, mod ? modPath : "(unknown)",
         mod ? (unsigned)((BYTE*)addr - (BYTE*)mod) : 0,
-        info->ExceptionRecord->ExceptionInformation[0]);
+        info->ExceptionRecord->ExceptionInformation[0],
+        (unsigned)info->ExceptionRecord->ExceptionInformation[1]);
     return EXCEPTION_CONTINUE_SEARCH;   // 不拦截，保持原行为
 }
 
@@ -631,9 +1474,20 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*lpReserved*/)
     LogW(L"配置文件：%s\n", iniPath);
     Log("Enabled=%d NoCD=%d Debug=%d\n",
         g_cfg.enabled, g_cfg.noCD, g_cfg.debug);
-    Log("Render: ForceBPP=%d(%d) WindowMode=%d SkipClipCursor=%d\n",
-        g_cfg.forceBPP, g_cfg.forcedBPP,
-        g_cfg.windowMode, g_cfg.skipClipCursor);
+    Log("Render: ForceBPP=%d(%d) WindowMode=%d SkipClipCursor=%d NonAAFont=%d FixColorKey32=%d FixNiceBlit=%d FixTestCoop=%d\n",
+        g_cfg.forceBPP, g_cfg.forcedBPP, g_cfg.windowMode,
+        g_cfg.skipClipCursor, g_cfg.nonAntialiasedFont,
+        g_cfg.fixColorKey32, g_cfg.fixNiceBlit, g_cfg.fixTestCoop);
+    LogW(L"Font: name=%s scale=%.2f color=%08X shadow=%08X shadowOn=%d\n",
+         g_cfg.fontName, g_cfg.fontSizeScale, g_cfg.textColor,
+         g_cfg.shadowColor, g_cfg.shadowEnabled);
+    Log("Font.Label : text=%08X shadow=%08X on=%d\n",
+        g_cfg.label.textColor, g_cfg.label.shadowColor, g_cfg.label.shadowEnabled);
+    Log("Font.Edit  : text=%08X shadow=%08X on=%d\n",
+        g_cfg.edit.textColor, g_cfg.edit.shadowColor, g_cfg.edit.shadowEnabled);
+    Log("Font.Emboss: text=%08X shadow=%08X on=%d mainBright=%.2f shadowBright=%.2f\n",
+        g_cfg.emboss.textColor, g_cfg.emboss.shadowColor, g_cfg.emboss.shadowEnabled,
+        g_cfg.embossMainBright, g_cfg.embossShadowBright);
     AddVectoredExceptionHandler(1, VectoredHandler);
 
     HMODULE hMain = GetModuleHandle(NULL);   // 主 exe 基址
@@ -651,7 +1505,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*lpReserved*/)
         Log("NoCD=0，跳过\n");
     }
 
-    if (g_cfg.forceBPP || g_cfg.windowMode > 0 || g_cfg.skipClipCursor) {
+    if (g_cfg.forceBPP || g_cfg.windowMode > 0 || g_cfg.skipClipCursor ||
+        g_cfg.nonAntialiasedFont || FontOverridesActive() || g_cfg.fixColorKey32 ||
+        g_cfg.fixTestCoop || g_cfg.fixNiceBlit) {
         HANDLE hThread = CreateThread(NULL, 0, RenderInitThread, NULL, 0, NULL);
         if (hThread) CloseHandle(hThread);
         else Log("!! 渲染 hook 线程创建失败 err=%lu\n", GetLastError());

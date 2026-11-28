@@ -249,3 +249,290 @@ hook 入口把 `cfg+14` 从 1 改成 0 → 走窗口化分支，该分支调
 
 **遗留限制**：无法加真实标题栏、无法居中——均为 2001 年渲染器的硬性限制。
 `WindowMode=2`（居中）和 `WindowX/Y` 非 0 仅作实验保留，实测会黑屏。
+
+---
+
+## 10. 32bpp 下文字/菜单底部发紫：根因与修复（2026-11-28）
+
+### 10.1 现象
+
+`ForceBPP=1` 后游戏能进主菜单，但主菜单中央 10 个菜单项整块都是洋红色，
+战斗界面的中文文字底部也残留紫色。修复前截图：
+`Documents/pg3_before_fontfix.bmp` / `Documents/crop_center.bmp`。
+
+### 10.2 真正根因：`1 << 32` 在 x86 上溢出成 0
+
+IDA 反编译 `PG3Draw.dll` 确认文字绘制链路：
+
+1. `DrawDllMainClass!sub_10005150`（`0x10005150`）构造 `LOGFONTA`，
+   `lfQuality = 0`（DEFAULT_QUALITY），然后调 `CreateFontIndirectA`。
+2. `GdiClass::BeginPreDraw`（`0x10004E30`）用 `*(this+22)` 填整个文字表面。
+3. `LabelClass::SetText`（`0x10005A20`）把同一个 COLORREF 设为 `SetBkColor`，
+   `SetBkMode(OPAQUE)` 后 `TextOutA`。
+4. `sub_10002A60` → `sub_10002960` 计算透明键：把 COLORREF 写到表面 (0,0)，
+   `GetSurfaceDesc` 读回原始像素，再：
+
+```asm
+mov ebx, 1
+shl ebx, cl          ; cl = ddpfPixelFormat.dwRGBBitCount
+dec ebx              ; 期望得到 (1<<bpp)-1 掩码
+and ebx, [lpSurface] ; 得到精确 color key
+```
+
+**致命点**：x86 `shl` 的移位计数只取 `CL` 低 5 位。bpp=16 时 `1<<16` 正常；
+bpp=32 时等价于 `1<<0`，`ebx=1`，`dec ebx=0`，掩码变成 **0**，
+于是 `SetColorKey(DDCKEY_SRCBLT, 0)` 永远匹配不上洋红背景，
+Blt 后洋红整块漏出，看起来就是"文字底部有紫色"。
+
+### 10.3 主修复：ColorKey32 hook
+
+在 `PG3Draw.dll` 内 hook `sub_10002960+0xE`（RVA `0x2A0E`）：
+
+- 原字节校验：`D3 E3 8B 4C 24`（`shl ebx,cl` + `mov ecx,[esp+38h]` 前 3 字节）。
+- detour 中 `cl >= 32` 时 `xor ebx, ebx`（`dec` 后得到 `0xFFFFFFFF` 全掩码），
+  否则照常 `shl ebx, cl`；随后补回被覆盖的 `mov ecx,[esp+38h]` 并跳回 `+0x14`。
+
+ini 开关：`[Render] FixColorKey32=1`，高级项 `ColorKeyShiftRVA=0x2A0E`。
+日志可见 `✓ ColorKey32 hook 已装：RVA=0x2A0E (shl ebx,cl -> bpp>=32 全掩码)`。
+
+### 10.4 辅助修复：非抗锯齿字体
+
+ClearType 仍可能把字形边缘与洋红做亚像素混合，留下细紫边。
+`NonAntialiasedFont=1` 通过 IAT hook `CreateFontIndirectA` 把
+`lfQuality` 强制为 `NONANTIALIASED_QUALITY(3)`。
+A/B 实测：单独开它**不能**消除整块洋红菜单（那是 10.3 的 bug），
+但能消除字形边缘的细紫边，所以默认保留。
+
+### 10.5 验证
+
+修复后截图 `Documents/pg3_after_colorkeyfix_menu.bmp`：中央菜单项的洋红背景
+全部消失，文字直接叠在桌面背景上且可读。插件日志同时显示两个 hook 安装成功。
+
+---
+
+## 11. 字体修改面板与阴影（2026-11-28）
+
+### 11.1 对象布局与绘制路径
+
+IDA 反编译 `PG3Draw.dll!LabelClass::SetText`（`0x10005A20`）确认：
+
+| 对象偏移 | 含义 | 来源 |
+|---|---|---|
+| `+0x80` | `HFONT` | `sub_10005150` 创建 |
+| `+0x84` | 文字字符串指针 | `SetText` 参数 |
+| `+0x88` | 正文 `COLORREF` | `MakeLabel` 的 a11 |
+| `+0x90` | 阴影 `COLORREF` | `MakeLabel` 的 a13 |
+| `+0x94` | 阴影开关 `BYTE` | `MakeLabel` 的 a14 |
+
+阴影由 `sub_10004F20` 画 4 个方向：`(x-1,y) / (x,y-1) / (x+1,y) / (x,y+1)`，
+颜色取 `+0x90`。老 BUG 的根因是 ClearType 把阴影色和洋红透明键混成粉色；
+关掉 ClearType 或直接用 ini 覆盖阴影色都能规避。
+
+### 11.2 实现
+
+1. **字体名 / 字号 / 样式**：IAT hook `CreateFontIndirectA`，在
+   `HookedCreateFontIndirectA` 里改写 `LOGFONTA`：
+   - `FontName` → `lfFaceName`（ACP 转换）
+   - `FontSizeScale` → 同步缩放 `lfHeight` / `lfWidth`
+   - `FontBold/Italic/Underline/StrikeOut` → 对应字段
+   - `NonAntialiasedFont` → `lfQuality = NONANTIALIASED_QUALITY`
+2. **正文色 / 阴影色 / 阴影开关**：inline hook `LabelClass::SetText` 入口
+   （RVA `0x5A20`，原字节校验 `83 EC 10 53 8B D9`），
+   在 `OnLabelSetText` 里按配置改写 `+0x88` / `+0x90` / `+0x94`。
+   默认 `ShadowColor=000000`，永久消除粉色阴影；
+   `ShadowEnabled=0` 可彻底关闭描边。
+
+### 11.3 ini 面板 `[Font]`
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `FontName` | 空 | 空 = 游戏默认（Times New Roman）；中文可用 `Microsoft YaHei` / `SimHei` / `SimSun` |
+| `FontSizeScale` | `1.0` | 字号缩放；实测 1.15 正常，过大可能溢出按钮 |
+| `FontBold/Italic/Underline/StrikeOut` | `-1` | -1=保持，0=关，1=开 |
+| `TextColor` | 空 | `RRGGBB`，空 = 保持游戏原色 |
+| `ShadowColor` | `000000` | `RRGGBB`，默认黑色，根治粉色阴影 |
+| `ShadowEnabled` | `1` | 0 = 关闭 4 方向阴影 |
+| `LabelSetTextRVA` | `0x5A20` | 高级项，DLL 版本变化时才改 |
+
+### 11.4 验证
+
+临时用 `FontName=Microsoft YaHei` + `FontSizeScale=1.15` 启动游戏，
+截图 `Documents/pg3_font_yahei115.bmp`：字体明显切换为雅黑且放大，
+阴影为深色、无粉色，界面无溢出。测试后 ini 已恢复默认（字体名空、缩放 1.0）。
+
+**限制**：阴影几何仍是游戏写死的四方向 ±1 像素，目前只能改颜色和开关；
+要改偏移需要进一步 hook `sub_10004F20`。
+
+---
+
+## 12. 三条文字路径独立配置（2026-11-28）
+
+### 12.1 为什么必须拆分
+
+第 11 节的统一 `TextColor=RRGGBB` 实测只让**部分**文字变色：战役选择界面里
+右侧标签变白了，但战役描述正文、将领名字没变。根因是游戏有**三套文字绘制类**，
+字段布局与绘制方式完全不同，单一 SetTextColor 覆盖无法一视同仁。
+
+### 12.2 三条路径（IDA 0x1000BF80 / PG3Draw.dll 确认）
+
+| 路径 | 函数 | 方式 | 正文/阴影字段 | 界面位置 |
+|---|---|---|---|---|
+| `LabelClass` | `0x5A20 SetText` | GDI | `+0x88` / `+0x90` / 开关 `+0x94` | 右栏标签、按钮名（难度/真实度） |
+| `EditClass` | `0x2FB0 Predraw` | GDI | `+0x84` / `+0x94` / 开关 `+0x98` | 战役描述正文、输入框（"古德里安"按钮） |
+| `EmbossLabelClass` | `0x3DF0 SetText` | DirectDraw 像素染色 | 无 COLORREF，靠 a2 浮点亮度 | "战役"大标题、将领姓名 |
+
+- Label / Edit 最终都调 GDI `SetTextColor`，但字段偏移不同。
+- Emboss **完全不走 GDI**：`sub_10003C40` 先用 `SetTextColor(0xFF00FF)` 画洋红 mask，
+  再由 `sub_10002480(surface, a2_float, color_key)` 做逐像素亮度混合生成浮雕。
+  三个 a2 是硬编码 `push` 立即数：`0x4000`=0.5(主字)、`0x4010`=0.5、`0x4020`=0.25(阴影)。
+
+### 12.3 实现
+
+1. `[Font.Label]`：inline hook `0x5A20`（复用第 11 节 hook），`OnLabelSetText` 改写
+   `+0x88/+0x90/+0x94`，用 label 路径配置。
+2. `[Font.Edit]`：新增 inline hook `0x2FB0`，入口字节 `83 EC 14 53 55 56`，
+   detour 补回 6 字节后 `OnEditPredraw` 改写 `+0x84/+0x94/+0x98`。
+3. `[Font.Emboss]`：patch `sub_10002480` 的 3 个 a2 立即数（校验首字节 `0x68`），
+   提供 `MainBrightness` / `ShadowBrightness`（0~1，0.5=原样）调明暗。
+   ★ Emboss 是像素染色，**不能用 RRGGBB 直接染色**，只能调亮度。
+4. `SetTextColor` IAT hook 改为**按返回地址分派**：
+   - 来自 `sub_10003C40`（Emboss mask）→ 放行，否则洋红透明键会坏；
+   - 来自 `sub_10004F20`（阴影）→ 放行，颜色已由对象字段 hook 决定；
+   - 来自 Label/Edit 函数体 → 用各自路径配置，避免全局覆盖。
+5. 全局 `[Font]` 段作为三段未设置项的默认值（向后兼容）。
+
+### 12.4 ini 面板
+
+```ini
+[Font]           ; 全局默认
+TextColor=       ; 留空=保持原色；三段未设置时继承这里
+ShadowColor=000000
+ShadowEnabled=1
+
+[Font.Label]     ; 右栏标签
+TextColor=FFFFFF
+ShadowColor=
+ShadowEnabled=-1 ; -1=继承全局
+
+[Font.Edit]      ; 战役描述正文/输入框
+TextColor=00FF00
+ShadowColor=
+ShadowEnabled=-1
+
+[Font.Emboss]    ; 浮雕标题/将领名（只能调亮度）
+MainBrightness=0.6    ; 留空=原样0.5
+ShadowBrightness=0.4
+```
+
+### 12.5 验证
+
+`[Font.Label] TextColor=FFFFFF` + `[Font.Edit] TextColor=00FF00` 实测
+（截图 `Documents/pg3_paths_enter_view.bmp`）：战役选择界面里
+右侧标签为白色、"古德里安"按钮（Edit 路径）为绿色、
+"战役"标题和将领名字（Emboss 路径）保持原色——三条路径完全分离，证明修法正确。
+测试后 ini 已恢复为三段留空（继承全局）。高级 RVA 项见 ini 末尾。
+
+---
+
+## 13. 崩溃转储分析与兜底修复（2026-11-28）
+
+### 13.1 minidump 直接解析（无 WinDbg）
+
+本机没装 WinDbg，写了 `Tools/build/analyze_dump.py` 直接读 minidump：
+ExceptionStream(6) → 异常码/地址/参数/线程上下文；ThreadList(3) → 栈范围；
+ModuleList(4) → 模块基址（注意 MINIDUMP_STRING 是 UTF-16LE，不是 UTF-8）；
+MemoryList(5) → 读栈内容。崩溃线程的 CONTEXT(716 字节) 里 Eip 在 +0xB8、
+Esp 在 +0xC4、Ebp 在 +0xB4（FloatSave 实际占 0x6C，比文档常见值少 4 字节）。
+
+运行：`python Tools/build/analyze_dump.py <dump> [max_stack_scan]`
+
+### 13.2 本次 dump（PG3-1.exe.28864.dmp）
+
+- 异常：`0xC0000005`，读访问 `0x8`，EIP=`PG3Rendr.dll+0x32F2B`
+- 寄存器：`eax=esi=0x80004001`(DDERR_UNSUPPORTED)、`ebx=0`、`edi/ebp`=表面对象
+- 栈回溯：`PG3Rendr+0x3215C → +0x2AF71 → +0x2ACF6 → +0x2BE72 → +0x26855`
+
+IDA 反编译 `sub_10032E20`（Terrain.cpp NiceBlit）还原出完整链条：
+
+1. 调用方（`0x10032157` / `0x10032980` 等）把 **lpSrcRect 第 5 个栈参数传 NULL**；
+2. `BltFast([edi].vtable+0x1C, ...)` 带 NULL 源矩形，现代 DirectDraw 返回
+   `DDERR_UNSUPPORTED (0x80004001)`；
+3. 错误分支 `0x10032F1C` 打完日志后掉进 `0x10032F2B`：
+   `mov edx,[ebx+8]` / `mov esi,[ebx]`，而 `ebx` 正是那个 NULL 矩形 → 访问 0x8；
+4. 之后才用 `Blt([edx+0x14])` 重试——但已经走不到。
+
+**结论：NULL 源矩形是游戏自身的 BUG，不是我们的 hook 引入的**（ForceBPP
+让游戏能跑足够远才暴露出来）。
+
+### 13.3 修复（[Crash] 配置段）
+
+1. **NiceBlit 入口 hook**（`RVA=0x32E20`，7 字节 `83 EC 14 8B 4C 24 2C`）：
+   detour 检查第 5 个栈参数 `[esp+0x14]`，为 NULL 时调
+   `IDirectDrawSurface4::GetSurfaceDesc(vtbl[22])` 取源表面尺寸，合成
+   `{0,0,w,h}` 写回参数——语义上 NULL 本来就等于整张表面，让 BltFast 正常成功。
+2. **崩溃点兜底 hook**（`RVA=0x32F2B`，5 字节 `8B 53 08 8B 33`）：
+   万一仍有路径带 NULL 走到错误分支，把 ebx 换成合法矩形再执行原指令。
+3. **TestCooperativeLevel 兜底**（`PG3Draw+0x6C34`，5 字节 `8B 08 FF 51 68`）：
+   历史 8/9 份 dump 崩在这里（`mov ecx,[eax]` 解引用空 lpDD）。
+   ForceBPP 已消除触发条件，再加一层：lpDD==NULL 时 `add esp,4` 弹掉
+   push 的 this，返回 `DDERR_SURFACELOST(0x887601C2)`，不再解引用。
+   ★ 注意栈平衡：hook 点 [esp]=lpDD（前面 push eax 的结果）、[esp+4]=返回地址。
+
+### 13.4 历史 dump 归类
+
+| 时间 | dump | 崩溃点 |
+|---|---|---|
+| 09:01~10:25 | 8 份 | `PG3Draw+0x6C34`（空 lpDD，ForceBPP 前遗留） |
+| 11:33 | 1 份 | `PG3Rendr+0x32F2B`（本次 NiceBlit NULL 矩形） |
+
+### 13.5 顺手修的日志 BUG
+
+VEH 原先打印 `ExceptionInformation[0]`（0=读/1=写/8=执行）当作"访问地址"，
+实际地址在 `[1]`。现已改为分别打印"类型"和"访问地址"。
+
+### 13.6 验证
+
+`[Crash] FixNiceBlit=1` / `FixTestCoop=1`，日志确认三个 hook 全部装上。
+实机走完主菜单 → 单人战斗 → 选战役 → 战斗介绍 → 游戏内地图，
+地形/单位正常渲染，无异常日志、无新 dump、进程稳定 3 分钟以上。
+
+## 14. 战场花屏（白块 / 黑底 / 白鼠标）根因与 Fix（2026-11-28 下午）
+
+用户反馈：战役介绍界面正常，点右下角「退出」**进入真正的 3D 战场**后：
+左上出现白色矩形、地图背景发黑、底部 UI 消失、鼠标指针变成白方块。
+
+### 14.1 定位方法
+
+用 `Tools/build/screenshot.py` + ffmpeg 裁剪 800x600 客户区，逐项 A/B 配置：
+每次只改 `PG3Fix.ini` 一个开关，重载存档 → 进战场 → 取像素 `(10,10)` 判断
+（纯白 `(255,255,255)` = 花屏，地形色 = 正常）。
+
+### 14.2 结论（两项独立致因）
+
+| 开关 | 战场表现 | 结论 |
+|---|---|---|
+| `ForceBPP=1`（强制 32bpp） | 必现左上白块 + 底部 UI 消失 | **关闭**（默认 0） |
+| `WindowMode=1/2`（窗口化） | 必现同样花屏 | **关闭**（默认 0，独占全屏） |
+| `NiceBlitEntryFix=1`（入口把 NULL 源矩形换成整张表面） | 现代 DDraw 的 `BltFast` 因此丢掉透明键，黑/白底直接盖在地图上 | **关闭**（默认 0） |
+| `NiceBlitCrashFix=1`（只在错误分支换矩形） | 正常渲染时完全不介入 | **保留**（默认 1） |
+| `FixColorKey32 / FixTestCoop / 字体 hook / ClipCursor` | 单独开关均不影响战场地形 | 保留 |
+
+额外修复：`RenderInitThread` 原先在「字体/色深/色键全部关闭」时**跳过
+PG3Draw hook 安装**，导致只有 `FixTestCoop` 或 `FixNiceBlit` 打开时兜底
+根本不生效。已把这两个开关加入 `drawDone` 判断，并把它们加入 DllMain
+是否创建 hook 线程的条件。
+
+### 14.3 exe 选择（重要）
+
+- `PG3-1.1-crack.exe`：`ForceBPP=0 + WindowMode=0` 下战场**完全正常**
+  （16bpp 独占全屏，无需 32bpp 兜底），且自带免 CD。
+- `PG3-1.exe`：Win11 下 16bpp 初始化会失败（黑屏或 `PG3Draw+0x6C34`
+  空 lpDD 崩溃），必须 `ForceBPP=1` 才能进游戏；而 32bpp 正是花屏致因。
+  即该 exe 在本机无法兼得「能进游戏」与「战场渲染正常」。
+  **推荐实际游玩使用 crack exe + 本插件。**
+
+### 14.4 当前出厂配置
+
+`[Render] ForceBPP=0 / WindowMode=0`，`[Crash] NiceBlitEntryFix=0 /
+NiceBlitCrashFix=1`。窗口化功能仍保留为实验选项，但默认关闭并在 ini
+中明确标注战场花屏限制。

@@ -57,16 +57,86 @@ python Tools/build/verify.py
 DirectDraw 不支持 16 位 `SetDisplayMode`。插件 hook `PG3Rendr!sub_100ED560`
 把色深强制为 32 位，并提供 3 种窗口模式（`PG3Fix.ini` 的 `WindowMode`）：
 
-- `0` = 独占全屏
-- `1` = 无边框窗口 800x600（**默认，最稳**，画面完整铺满）
+- `0` = 独占全屏（当前部署配置，多数玩家使用）
+- `1` = 无边框窗口 800x600（模板默认，最稳，画面完整铺满）
 - `2` = 同上但尝试居中（老渲染器 clipper 绑定创建位置，实测会黑屏，仅实验保留）
 
 窗口尺寸通过 `WindowWidth/WindowHeight` 配置；游戏逻辑分辨率写死 800x600，
 改大只会让画面缩在角落，别乱调。详细踩坑记录与原因见
 `Documents/HOOK_NOTES.md` 第 9 节。
 
-## 后续
+## 32bpp 文字/菜单紫色底边修复
 
-若要真正实现"带标题栏 + 自由居中"的标准窗口，需要 hook 游戏的
-`CreateWindowEx` 在窗口**创建时**就设好样式和位置（创建后再改会因
-custom WndProc / DirectDraw clipper 导致黑屏）。工作量较大，暂未实现。
+真正根因在 `PG3Draw.dll`：它用 `1 << 色深` 计算 DirectDraw 透明键掩码，
+32 位时 x86 移位取模导致掩码变成 0，洋红透明键失效，背景整块漏出。
+插件 hook 该处指令，让 32bpp 使用全掩码；同时把字体强制为非抗锯齿，
+消除 ClearType 在字形边缘留下的细紫边。
+对应 ini：`[Render] FixColorKey32=1`（主修复）、`NonAntialiasedFont=1`（辅助）。
+详见 `Documents/HOOK_NOTES.md` 第 10 节。
+
+## 字体修改面板
+
+`PG3Fix.ini` 新增 `[Font]` 段，可覆盖字体名、字号缩放、粗体/斜体/下划线、
+正文颜色、阴影颜色和阴影开关。默认不换字体、不缩放，只把阴影强制为黑色，
+以根治老版本"ClearType 下文字阴影变粉"的问题。
+
+```ini
+[Font]
+FontName=Microsoft YaHei   ; 留空 = 游戏默认
+FontSizeScale=1.15         ; 1.0 = 原样
+TextColor=                 ; RRGGBB，留空 = 保持原色
+ShadowColor=000000         ; 默认黑，不再发粉
+ShadowEnabled=1
+```
+
+实测雅黑 + 1.15 倍字号可正常显示，无溢出。阴影偏移仍是游戏写死的四方向 ±1，
+目前只能改颜色和开关。详见 `Documents/HOOK_NOTES.md` 第 11 节。
+
+### 三条绘制路径独立配置
+
+游戏有三套文字类，字段布局和绘制方式都不同，统一配一个颜色只会让部分文字变色。
+现在 `[Font]` 作为全局默认，另有三个独立段（留空则继承全局）：
+
+| 配置段 | 对应文字 | 可改 |
+|---|---|---|
+| `[Font.Label]` | 右栏标签、按钮名（难度/真实度） | 正文色、阴影色、阴影开关 |
+| `[Font.Edit]` | 战役描述正文、输入框 | 正文色、阴影色、阴影开关 |
+| `[Font.Emboss]` | "战役"大标题、将领姓名 | 亮度（像素染色，**不支持 RRGGBB**） |
+
+```ini
+[Font.Label]
+TextColor=FFFFFF           ; 右栏标签改白
+[Font.Edit]
+TextColor=00FF00           ; 战役描述正文改绿
+[Font.Emboss]
+MainBrightness=0.6         ; 浮雕字调亮（0.5=原样）
+ShadowBrightness=0.4
+```
+
+实测三路径完全分离：右侧标签白、"古德里安"按钮（Edit）绿、浮雕标题保持原色。
+详见 `Documents/HOOK_NOTES.md` 第 12 节。
+
+## 崩溃兜底
+
+`[Crash]` 段默认开启两项保护（由转储分析定位，详见 `HOOK_NOTES.md` 第 13 节）：
+
+- `FixNiceBlit=1`：PG3Rendr 地形 `BltFast` 的 NULL 源矩形在异常路径会让
+  游戏错误分支解引用空指针崩溃。**只在崩溃点兜底**（`NiceBlitCrashFix=1`）；
+  `NiceBlitEntryFix` 默认关闭——入口替换会让透明键失效，战场直接黑底/白块。
+- `FixTestCoop=1`：PG3Draw 的 `TestCooperativeLevel` 在 lpDD 为空时裸解引用
+  （历史 dump 最高频崩溃点）。插件在 DirectDraw 未就绪时返回
+  `DDERR_SURFACELOST` 而非崩溃。
+
+分析转储可用 `python Tools/build/analyze_dump.py <dump文件>`（无需 WinDbg）。
+
+## 战场花屏限制（必读）
+
+实测 `ForceBPP=1`（强制 32bpp）和 `WindowMode=1/2`（窗口化）都会让
+**真正的 3D 战场**出现左上白块、底部 UI 消失、鼠标白方块、地图发黑；
+战役介绍/大地图界面看起来正常，所以很容易误判为"窗口化成功"。
+出厂配置已改为 `ForceBPP=0`、`WindowMode=0`（独占全屏 16bpp），
+窗口化仅作为实验选项保留。详见 `Documents/HOOK_NOTES.md` 第 14 节。
+
+推荐玩法：使用自带免 CD 的 `PG3-1.1-crack.exe` + 本插件（默认配置）。
+`PG3-1.exe` 在本机必须用 32bpp 才能启动，而 32bpp 恰好会花屏，
+无法兼得。

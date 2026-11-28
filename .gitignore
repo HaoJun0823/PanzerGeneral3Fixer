@@ -31,8 +31,17 @@ PG3Fix_DLL/**/*.lib
 PG3Fix_DLL/**/*.log
 PG3Fix_DLL/build/
 
-# ---- 根目录调试截图（Frida 探测时抓屏，体积大且非交付物）----
+# ---- 调试截图（Frida 探测 / 修复前后对比，体积大且非交付物）----
 /*.png
+Documents/*.bmp
+Documents/*.jpg
+
+# ---- 一次性调试输出 / 临时运行时错误日志 ----
+Documents/crash_*.txt
+RenderErr.txt
+
+# ---- 本地测试打包（含 crack exe，不入库）----
+*.zip
 
 # ---- 运行日志 ----
 *.log
