@@ -130,3 +130,74 @@ python Tools/build/verify.py                     # 验证位数 + 特征码逻�
       以及多个 Frida 脚本（`frida_force32.py` / `frida_bypass.py` 等）在试 PG3Rendr.dll
       的显示模式检查。可作为下一个 DLL hook 功能候选。
 - [ ] 若有新版本 exe，用 `verify.py` 的扫描逻辑先确认特征码命中，再决定是否改 ini。
+
+---
+
+## 8. 两个 exe 的全量对比与崩溃定位（2026-11-28）
+
+### 8.1 工具
+
+- `Tools/build/compare_exes.py <A> <B>`：PE 头 / 节表 / 导入表 / 逐字节 diff（带 RVA 映射）。
+- `Tools/build/analyze_diff.py`：overlay、IAT 重定向、新增代码引用、保护标记。
+
+### 8.2 基本事实
+
+| | `PG3-1.exe` | `PG3-1.1-crack.exe` |
+|---|---|---|
+| 大小 | 475,192 | 475,136 |
+| SHA256 | 181B216D…61FB | 2D44D6B1…5331 |
+| PE timestamp | `0x3AFFBDA7`（2001-05-14） | `0x31313931`（ASCII `"1191"`，伪造） |
+| 节表 | `.text/.rdata/.data/.rsrc` | 同上，仅 VirtualSize 微增 |
+| 导入表 | 13 个 DLL，**完全一致** | 13 个 DLL，**完全一致** |
+| 尾部 overlay | 56 字节 `NB10` PDB 调试信息 | 无（被 crack 工具剥掉） |
+
+两者都是 1.1、都已脱壳；B 带 `unwrapped with unSafeDISC`（`0x2A0`）和
+`BoG_`（`0xFD4`）署名。合计 633 字节 / 237 个连续差异块，绝大多数是
+DOS stub、导入表 hint 清零等脱壳噪声。
+
+### 8.3 真正改变逻辑的差异（共 3 类）
+
+1. **`0xBCDD`：`75`(jnz) → `EB`(jmp)** —— 唯一的 CD 检测绕过，也是插件 patch 的点。
+2. **`0x4F46 / 0x4FDB / 0x5096 / 0x5179`：`6A 64` → `6A 5A`（100 → 90）**。
+   IDA 反编译确认都在 `sub_403D00`（`ScrArmyMgmtClass` 将领信息界面初始化）
+   里，是 `MakeLabel(..., 字体名, 字号, 颜色, ...)` 的**字号参数**，属 UI 微调。
+3. **`0x5E12E` 起 24 字节**：B 在 `.text` 尾部填充区写了一个 `strlen` 实现
+   （`.text` VirtualSize 因此 +0x18），未发现任何 E8/IAT 引用，基本是死代码。
+
+**结论：两个 exe 的功能差异只有那 1 字节 CD 跳转。**
+
+### 8.4 崩溃其实不在 exe：WER + IDA 定位
+
+Windows 应用程序日志（2026-11-28 09:07/09:08/10:11）一致显示：
+
+```
+出错应用程序：PG3-1.exe
+出错模块：    PG3Draw.dll
+异常代码：    0xC0000005
+错误偏移：    0x00006C34
+```
+
+且 09:01 的 `PG3-1.1.exe`（当时 crack 的文件名）**也在同一地址崩溃**——
+说明这不是 exe 差异造成的，而是渲染初始化失败后的空指针解引用。
+
+IDA（PG3Draw.dll，ImageBase `0x10000000`）反汇编：
+
+```asm
+10006C30  mov eax, [ecx+10h]      ; eax = lpDD (DrawDllMainClass+0x10)
+10006C33  push eax
+10006C34  mov ecx, [eax]          ; ← 崩溃点：lpDD == NULL
+10006C36  call dword ptr [ecx+68h] ; IDirectDraw4::TestCooperativeLevel
+10006C39  retn
+```
+
+调用方在 exe 窗口过程 `sub_40A840` 的自定义消息 `0x408` 分支（`0x40B316`）。
+配合 `RenderErr.txt` 的 `Render create failed: desired fullscreen display mode not supported`，
+链路是：**全屏显示模式创建失败 → DirectDraw 对象为空 → 窗口收到 0x408 →
+TestCooperativeLevel 解引用空指针 → 崩溃**。
+
+### 8.5 下一步候选（尚未实现）
+
+- 在插件里 hook `TestCooperativeLevel`，当 `lpDD == NULL` 时直接返回 0（DD_OK），
+  让消息循环别崩；或
+- 继续修 `PG3Rendr.dll` 的显示模式选择（工作区已有 `frida_force32.py` 等实验），
+  让 DirectDraw 初始化真正成功——这是更根本的解法。
