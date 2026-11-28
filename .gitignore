@@ -1,0 +1,51 @@
+# ============================================================
+# PanzerGeneral3Fixer — 仓库忽略规则
+# 原则：只入库源码 / 文档 / 配置 / 构建输入；产物与调试痕迹不入库。
+# ============================================================
+
+# ---- 版本控制 / IDE ----
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.vsidx
+*.ipch
+*.VC.db
+*.sdf
+*.opensdf
+
+# ---- 构建产物（PG3Fix_DLL 工程，cl /LD 输出）----
+PG3Fix_DLL/**/Release/
+PG3Fix_DLL/**/Debug/
+PG3Fix_DLL/**/Win32/
+PG3Fix_DLL/**/x64/
+PG3Fix_DLL/**/obj/
+PG3Fix_DLL/**/ipch/
+PG3Fix_DLL/**/*.dll
+PG3Fix_DLL/**/*.asi
+PG3Fix_DLL/**/*.pdb
+PG3Fix_DLL/**/*.ilk
+PG3Fix_DLL/**/*.exp
+PG3Fix_DLL/**/*.lib
+PG3Fix_DLL/**/*.log
+PG3Fix_DLL/build/
+
+# ---- 根目录调试截图（Frida 探测时抓屏，体积大且非交付物）----
+/*.png
+
+# ---- 运行日志 ----
+*.log
+
+# ---- Python ----
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# ---- 工作区记忆 / 个人笔记 ----
+.workbuddy/
+
+# ---- 反向放行：ASI loader 是构建输入，必须入库 ----
+!dist/common/winmm.dll
