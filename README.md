@@ -89,8 +89,24 @@ ShadowColor=000000         ; 默认黑，不再发粉
 ShadowEnabled=1
 ```
 
-实测雅黑 + 1.15 倍字号可正常显示，无溢出。阴影偏移仍是游戏写死的四方向 ±1，
-目前只能改颜色和开关。详见 `Documents/HOOK_NOTES.md` 第 11 节。
+实测雅黑 + 1.15 倍字号可正常显示，无溢出。详见 `Documents/HOOK_NOTES.md` 第 11 节。
+
+### 字体描边（默认开）
+
+800x600 画面拉伸后，原版四方向 ±1 阴影几乎糊掉。现在把阴影升级为
+半径可调的环形描边，覆盖 GDI 标签/版本号与浮雕大字（"战役"标题、将领姓名）：
+
+```ini
+[Font]
+OutlineEnabled=1        ; 0 = 完全保持原样
+OutlineColor=           ; 留空 = 继承 ShadowColor=000000
+OutlineRadius=1         ; 0..4；建议 1~2，实测 3 会糊成黑块
+OutlineStyle=1          ; 0=四方向 1=八方向（默认）
+```
+
+`[Font.Label]` / `[Font.Edit]` / `[Font.Emboss]` 也可各自用
+`OutlineColor / OutlineRadius / OutlineStyle` 覆盖；Emboss 的颜色由
+`ShadowBrightness` 决定，`OutlineColor` 不适用。详见 `HOOK_NOTES.md` 第 15 节。
 
 ### 三条绘制路径独立配置
 

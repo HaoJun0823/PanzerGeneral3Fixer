@@ -55,8 +55,9 @@ struct Cfg {
     BOOL  borderlessWindowed = FALSE; // 由 windowMode==1 派生，保留给内部逻辑
     int   windowW           = 0;     // 窗口宽度；0 = 当前屏幕宽度
     int   windowH           = 0;     // 窗口高度；0 = 当前屏幕高度
-    int   windowX           = 0;     // 窗口左上角 X（默认 0，改大画面会黑）
-    int   windowY           = 0;     // 窗口左上角 Y
+    int   windowX           = 0;     // 窗口左上角 X（WindowCenter=0 时生效）
+    int   windowY           = 0;     // 窗口左上角 Y（WindowCenter=0 时生效）
+    BOOL  windowCenter      = TRUE;  // 自动把窗口放到屏幕正中（优先于 WindowX/Y）
     BOOL  overrideRenderSize = FALSE;// 是否把 cfg 渲染尺寸改成窗口尺寸（实测画面仍按 800x600，默认关）
     BOOL  skipClipCursor    = TRUE;  // 忽略 exe 的 ClipCursor(0,0,800,600) 鼠标锁定
     BOOL  logRendrErrors    = TRUE;  // 把 PG3Rendr 的 OutputDebugString 错误写进日志
@@ -86,12 +87,26 @@ struct Cfg {
         COLORREF textColor    = 0xFFFFFFFF;  // 正文色；FFFFFFFF=继承全局
         COLORREF shadowColor  = 0xFFFFFFFF;  // 阴影色；FFFFFFFF=继承全局
         int      shadowEnabled = -1;          // -1=继承全局 0=关 1=开
+        // 描边：留空 / -1 = 继承 [Font] 全局段
+        COLORREF outlineColor = 0xFFFFFFFF;
+        int      outlineRadius = -1;          // 0..4
+        int      outlineStyle  = -1;          // 0=四方向 1=八方向（含斜角）
     } label, edit, emboss;
 
     // 颜色用 RRGGBB 文本；0xFFFFFFFF = 保持游戏原色
     COLORREF textColor    = 0xFFFFFFFF;
     COLORREF shadowColor  = 0xFFFFFFFF;
     BOOL     shadowEnabled = TRUE;
+
+    // ---- 字体描边（PG3Draw.dll）----
+    // 游戏原本只在阴影函数 sub_10004F20 里画 4 个 ±1 像素方向。
+    // 800x600 画面被拉伸后，1px 阴影几乎糊没；这里整段替换该函数，
+    // 按配置画 8 方向（或原样 4 方向）的环形描边，半径可调。
+    // 描边走原有阴影通道：OutlineEnabled=1 且 ShadowEnabled=1 时生效。
+    BOOL     outlineEnabled = TRUE;   // 默认开：比原来 4 方向更清楚
+    COLORREF outlineColor   = 0xFFFFFFFF; // FFFFFFFF=继承 ShadowColor
+    int      outlineRadius  = 1;      // 0..4；0 = 不画描边
+    int      outlineStyle   = 1;      // 0=四方向 1=八方向（默认）
     DWORD   labelSetTextRVA = 0x5A20; // PG3Draw!LabelClass::SetText
     DWORD   editPredrawRVA  = 0x2FB0; // PG3Draw!EditClass::Predraw
     DWORD   embossSetTextRVA = 0x3DF0;// PG3Draw!EmbossLabelClass::SetText
@@ -274,6 +289,7 @@ static void LoadConfig(const wchar_t* iniPath)
     g_cfg.windowH            = GetPrivateProfileIntW(L"Render", L"WindowHeight", 0, iniPath);
     g_cfg.windowX            = GetPrivateProfileIntW(L"Render", L"WindowX",  0, iniPath);
     g_cfg.windowY            = GetPrivateProfileIntW(L"Render", L"WindowY",  0, iniPath);
+    g_cfg.windowCenter       = GetPrivateProfileIntW(L"Render", L"WindowCenter", 1, iniPath) != 0;
     g_cfg.overrideRenderSize = GetPrivateProfileIntW(L"Render", L"OverrideRenderSize", 1, iniPath) != 0;
     g_cfg.skipClipCursor     = GetPrivateProfileIntW(L"Render", L"SkipClipCursor",     1, iniPath) != 0;
     g_cfg.logRendrErrors     = GetPrivateProfileIntW(L"Render", L"LogRendrErrors",     1, iniPath) != 0;
@@ -296,18 +312,41 @@ static void LoadConfig(const wchar_t* iniPath)
     g_cfg.textColor     = ReadIniColor(L"Font", L"TextColor",   iniPath);
     g_cfg.shadowColor   = ReadIniColor(L"Font", L"ShadowColor", iniPath);
     g_cfg.shadowEnabled = GetPrivateProfileIntW(L"Font", L"ShadowEnabled", 1, iniPath) != 0;
+    g_cfg.outlineEnabled = GetPrivateProfileIntW(L"Font", L"OutlineEnabled", 1, iniPath) != 0;
+    g_cfg.outlineColor   = ReadIniColor(L"Font", L"OutlineColor", iniPath);
+    g_cfg.outlineRadius  = GetPrivateProfileIntW(L"Font", L"OutlineRadius", 1, iniPath);
+    if (g_cfg.outlineRadius < 0 || g_cfg.outlineRadius > 4) g_cfg.outlineRadius = 1;
+    g_cfg.outlineStyle   = GetPrivateProfileIntW(L"Font", L"OutlineStyle", 1, iniPath);
+    if (g_cfg.outlineStyle < 0 || g_cfg.outlineStyle > 1) g_cfg.outlineStyle = 1;
 
     // 三条路径各自的覆盖。未设置的值（FFFFFFFF / -1）在使用时回退到全局段。
     g_cfg.label.textColor     = ReadIniColor(L"Font.Label", L"TextColor",   iniPath);
     g_cfg.label.shadowColor   = ReadIniColor(L"Font.Label", L"ShadowColor", iniPath);
     g_cfg.label.shadowEnabled = GetPrivateProfileIntW(L"Font.Label", L"ShadowEnabled", -1, iniPath);
+    g_cfg.label.outlineColor  = ReadIniColor(L"Font.Label", L"OutlineColor", iniPath);
+    g_cfg.label.outlineRadius = GetPrivateProfileIntW(L"Font.Label", L"OutlineRadius", -1, iniPath);
+    if (g_cfg.label.outlineRadius < -1 || g_cfg.label.outlineRadius > 4) g_cfg.label.outlineRadius = -1;
+    g_cfg.label.outlineStyle  = GetPrivateProfileIntW(L"Font.Label", L"OutlineStyle", -1, iniPath);
+    if (g_cfg.label.outlineStyle < -1 || g_cfg.label.outlineStyle > 1) g_cfg.label.outlineStyle = -1;
     g_cfg.edit.textColor      = ReadIniColor(L"Font.Edit",  L"TextColor",   iniPath);
     g_cfg.edit.shadowColor    = ReadIniColor(L"Font.Edit",  L"ShadowColor", iniPath);
     g_cfg.edit.shadowEnabled  = GetPrivateProfileIntW(L"Font.Edit",  L"ShadowEnabled", -1, iniPath);
+    g_cfg.edit.outlineColor   = ReadIniColor(L"Font.Edit",  L"OutlineColor", iniPath);
+    g_cfg.edit.outlineRadius  = GetPrivateProfileIntW(L"Font.Edit",  L"OutlineRadius", -1, iniPath);
+    if (g_cfg.edit.outlineRadius < -1 || g_cfg.edit.outlineRadius > 4) g_cfg.edit.outlineRadius = -1;
+    g_cfg.edit.outlineStyle   = GetPrivateProfileIntW(L"Font.Edit",  L"OutlineStyle", -1, iniPath);
+    if (g_cfg.edit.outlineStyle < -1 || g_cfg.edit.outlineStyle > 1) g_cfg.edit.outlineStyle = -1;
     // Emboss 路径颜色通过像素染色的亮度参数实现，同样支持独立覆盖
     g_cfg.emboss.textColor    = ReadIniColor(L"Font.Emboss", L"TextColor",   iniPath);
     g_cfg.emboss.shadowColor  = ReadIniColor(L"Font.Emboss", L"ShadowColor", iniPath);
     g_cfg.emboss.shadowEnabled= GetPrivateProfileIntW(L"Font.Emboss", L"ShadowEnabled", -1, iniPath);
+    g_cfg.emboss.outlineColor = ReadIniColor(L"Font.Emboss", L"OutlineColor", iniPath);
+    g_cfg.emboss.outlineRadius= GetPrivateProfileIntW(L"Font.Emboss", L"OutlineRadius", -1, iniPath);
+    if (g_cfg.emboss.outlineRadius < -1 || g_cfg.emboss.outlineRadius > 4)
+        g_cfg.emboss.outlineRadius = -1;
+    g_cfg.emboss.outlineStyle  = GetPrivateProfileIntW(L"Font.Emboss", L"OutlineStyle", -1, iniPath);
+    if (g_cfg.emboss.outlineStyle < -1 || g_cfg.emboss.outlineStyle > 1)
+        g_cfg.emboss.outlineStyle = -1;
     GetPrivateProfileStringW(L"Font.Emboss", L"MainBrightness", L"", buf, 128, iniPath);
     if (buf[0]) {
         double d = _wtof(buf);
@@ -544,6 +583,38 @@ skip_h:
     }
 }
 
+// ★ 关键：DirectDraw 在渲染器创建时把 clipper/surface 绑定到窗口当时的位置。
+// 若创建时窗口已经在居中位置，画面会全黑；但只要先让它留在 (0,0) 正常创建，
+// 之后再移动窗口，画面就完全正常（实测移动前后逐像素一致）。
+// 因此把"居中"延后到 RenderCreate 完成之后，用一次性延迟线程执行。
+static HWND  g_deferredCenterHwnd = NULL;
+static volatile LONG g_deferredCenterStarted = 0;
+
+static DWORD WINAPI DeferredCenterThread(LPVOID)
+{
+    Sleep(1500);   // 等 RenderCreate / 首个 surface 创建完成
+    HWND hwnd = g_deferredCenterHwnd;
+    if (!hwnd || !IsWindow(hwnd)) return 0;
+
+    RECT rc;
+    GetWindowRect(hwnd, &rc);
+    int winW = rc.right - rc.left;
+    int winH = rc.bottom - rc.top;
+    int x = g_cfg.windowX;
+    int y = g_cfg.windowY;
+    if (g_cfg.windowCenter) {
+        x = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
+        y = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+    }
+    // 只改位置：SWP_NOSIZE|SWP_NOZORDER，避免 FRAMECHANGED 扰动渲染器
+    SetWindowPos(hwnd, NULL, x, y, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    Log("  [延迟居中] 窗口 %dx%d -> (%d,%d)\n", winW, winH, x, y);
+    return 0;
+}
+
 // sub_100F4F60 入口前：ecx=this, [esp+4]=a2(配置结构), [esp+8]=a3
 static void __cdecl OnBeforeRenderCreate(void* cfg)
 {
@@ -570,17 +641,19 @@ static void __cdecl OnBeforeRenderCreate(void* cfg)
                            WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
             SetWindowLongW(hwnd, GWL_EXSTYLE,
                            GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_TOPMOST);
-            // ★ 老渲染器的 DirectDraw clipper 绑定创建时的窗口位置，
-            //   窗口一旦不在 (0,0) 画面就黑。所以默认左上角；
-            //   WindowX/WindowY 仅供实验（改了多半会黑屏）。
-            int x = g_cfg.windowX;
-            int y = g_cfg.windowY;
-            SetWindowPos(hwnd, HWND_TOPMOST, x, y, winW, winH,
-                         SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-            Log("  窗口已居中：%dx%d @(%d,%d) mode=%d\n",
-                winW, winH, x, y, g_cfg.windowMode);
+            // ★ 不在这里移动窗口！创建时必须保持 (0,0)，否则 DirectDraw
+            //   把 surface/clipper 绑到错位坐标 -> 全黑。交给延迟线程在
+            //   渲染器创建完成后再居中（实测此时移动画面完全正常）。
+            g_deferredCenterHwnd = hwnd;
+            if (InterlockedCompareExchange(&g_deferredCenterStarted, 1, 0) == 0) {
+                HANDLE h = CreateThread(NULL, 0, DeferredCenterThread, NULL, 0, NULL);
+                if (h) CloseHandle(h);
+                Log("  已排入延迟居中线程 (mode=%d, center=%d)\n",
+                    g_cfg.windowMode, g_cfg.windowCenter);
+            }
+            (void)winW; (void)winH;
             // 注：不 subclass 窗口过程——该游戏的 WndProc 指针特殊
-            //   (0xFFFF0F73)，替换后画面变黑。用 Alt+拖拽移动窗口即可。
+            //   (0xFFFF0F73)，替换后画面变黑。
         }
         if (g_cfg.overrideRenderSize) {
             *(int*)((BYTE*)cfg + 12) = w;
@@ -678,7 +751,9 @@ static BOOL PathShadowOn(const Cfg::PathCfg& p)
 static BOOL PathActive(const Cfg::PathCfg& p)
 {
     return p.textColor != 0xFFFFFFFF || p.shadowColor != 0xFFFFFFFF ||
-           p.shadowEnabled >= 0;
+           p.shadowEnabled >= 0 ||
+           p.outlineColor != 0xFFFFFFFF || p.outlineRadius >= 0 ||
+           p.outlineStyle >= 0;
 }
 
 static BOOL FontOverridesActive()
@@ -687,7 +762,9 @@ static BOOL FontOverridesActive()
            g_cfg.fontBold >= 0 || g_cfg.fontItalic >= 0 ||
            g_cfg.fontUnderline >= 0 || g_cfg.fontStrikeOut >= 0 ||
            g_cfg.textColor != 0xFFFFFFFF || g_cfg.shadowColor != 0xFFFFFFFF ||
-           !g_cfg.shadowEnabled ||
+           !g_cfg.shadowEnabled || g_cfg.outlineEnabled ||
+           g_cfg.outlineColor != 0xFFFFFFFF || g_cfg.outlineRadius != 1 ||
+           g_cfg.outlineStyle != 1 ||
            PathActive(g_cfg.label) || PathActive(g_cfg.edit) ||
            PathActive(g_cfg.emboss) ||
            g_cfg.embossMainBright >= 0.0f || g_cfg.embossShadowBright >= 0.0f;
@@ -1016,6 +1093,346 @@ static void InstallSetTextColorHook(HMODULE draw)
 }
 
 // ---------------------------------------------------------------------------
+// [Outline] 字体描边：替换 PG3Draw!sub_10004F20
+// ---------------------------------------------------------------------------
+// 原函数只画 4 个 ±1 像素的阴影点：
+//   SetTextColor(hdc, color); SetBkMode(hdc, TRANSPARENT);
+//   TextOutA(x-1,y) / (x,y-1) / (x+1,y) / (x,y+1)
+// 800x600 画面被拉伸后这点阴影几乎看不见。这里整段替换该函数，按 ini
+// 配置画半径 0..4 的环形描边；颜色默认继承 ShadowColor（000000）。
+// 调用方在返回后会自己画正文，所以这里只画描边，不画正文。
+//
+// 用 gdi32 的真实入口（GetProcAddress）而不是 PG3Draw 的 IAT，避免和
+// HookedSetTextColor / HookedCreateFontIndirectA 互相递归。
+typedef int   (WINAPI *PFN_SetBkMode)(HDC, int);
+typedef BOOL  (WINAPI *PFN_TextOutA)(HDC, int, int, LPCSTR, int);
+typedef COLORREF (WINAPI *PFN_SetBkColor)(HDC, COLORREF);
+typedef HPEN  (WINAPI *PFN_CreatePen)(int, int, COLORREF);
+typedef HBRUSH (WINAPI *PFN_CreateSolidBrush)(COLORREF);
+typedef HGDIOBJ (WINAPI *PFN_SelectObject)(HDC, HGDIOBJ);
+typedef BOOL  (WINAPI *PFN_Rectangle)(HDC, int, int, int, int);
+typedef BOOL  (WINAPI *PFN_DeleteObject)(HGDIOBJ);
+// PG3Draw!GdiClass::BeginPreDraw / EndPreDraw（__thiscall，内部私有函数）
+typedef HDC (__thiscall *PFN_BeginPreDraw)(void*);
+typedef void (__thiscall *PFN_EndPreDraw)(void*);
+static PFN_SetTextColor g_realSetTextColor = NULL;
+static PFN_SetBkMode g_realSetBkMode = NULL;
+static PFN_TextOutA  g_realTextOutA  = NULL;
+static PFN_SetBkColor g_realSetBkColor = NULL;
+static PFN_CreatePen g_realCreatePen = NULL;
+static PFN_CreateSolidBrush g_realCreateSolidBrush = NULL;
+static PFN_SelectObject g_realSelectObject = NULL;
+static PFN_Rectangle g_realRectangle = NULL;
+static PFN_DeleteObject g_realDeleteObject = NULL;
+static PFN_BeginPreDraw g_beginPreDraw = NULL;
+static PFN_EndPreDraw   g_endPreDraw   = NULL;
+static BOOL  g_outlineHookInstalled = FALSE;
+static BOOL  g_embossHookInstalled = FALSE;
+static BYTE* g_shadowDrawBack = NULL;   // 仅用于日志/诊断
+
+static void InitOutlineGdi(HMODULE draw = NULL)
+{
+    // draw 句柄只在第一次传入，必须无条件缓存这两个内部函数地址。
+    if (draw) {
+        g_beginPreDraw = (PFN_BeginPreDraw)((BYTE*)draw + 0x4E30);
+        g_endPreDraw   = (PFN_EndPreDraw)  ((BYTE*)draw + 0x4F00);
+    }
+    if (g_realSetTextColor && g_realSetBkMode && g_realTextOutA &&
+        g_realSetBkColor && g_realCreatePen && g_realCreateSolidBrush &&
+        g_realSelectObject && g_realRectangle && g_realDeleteObject) return;
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+    if (!gdi) return;
+    g_realSetTextColor     = (PFN_SetTextColor)     GetProcAddress(gdi, "SetTextColor");
+    g_realSetBkMode        = (PFN_SetBkMode)        GetProcAddress(gdi, "SetBkMode");
+    g_realTextOutA         = (PFN_TextOutA)         GetProcAddress(gdi, "TextOutA");
+    g_realSetBkColor       = (PFN_SetBkColor)       GetProcAddress(gdi, "SetBkColor");
+    g_realCreatePen        = (PFN_CreatePen)        GetProcAddress(gdi, "CreatePen");
+    g_realCreateSolidBrush = (PFN_CreateSolidBrush) GetProcAddress(gdi, "CreateSolidBrush");
+    g_realSelectObject     = (PFN_SelectObject)     GetProcAddress(gdi, "SelectObject");
+    g_realRectangle        = (PFN_Rectangle)        GetProcAddress(gdi, "Rectangle");
+    g_realDeleteObject     = (PFN_DeleteObject)     GetProcAddress(gdi, "DeleteObject");
+}
+
+// 根据调用 sub_10004F20 的返回地址判断属于哪条文字路径。
+// 实测调用点：Edit 0x100030D8/31A8/32A9，Label 0x10005B95，
+// 另一个列表类 0x10006599（按全局配置处理）。
+static const Cfg::PathCfg* OutlinePathForReturn(DWORD ret)
+{
+    DWORD base = g_drawBase;
+    if (!base || ret < base) return NULL;
+    DWORD rva = ret - base;
+    if (rva >= g_cfg.editPredrawRVA  && rva < g_cfg.editPredrawRVA  + 0x600)
+        return &g_cfg.edit;
+    if (rva >= g_cfg.labelSetTextRVA && rva < g_cfg.labelSetTextRVA + 0x600)
+        return &g_cfg.label;
+    return NULL;
+}
+
+static void __cdecl OnShadowDrawOutline(DWORD ret, void* self,
+                                        int x, int y, LPCSTR str, int len,
+                                        COLORREF fallbackColor)
+{
+    if (!self || !str || len <= 0) return;
+    InitOutlineGdi();
+    if (!g_realTextOutA || !g_realSetTextColor || !g_realSetBkMode) return;
+
+    const Cfg::PathCfg* pc = OutlinePathForReturn(ret);
+    int radius = g_cfg.outlineRadius;
+    int style  = g_cfg.outlineStyle;
+    COLORREF color = g_cfg.outlineColor;
+    if (pc) {
+        if (pc->outlineRadius >= 0) radius = pc->outlineRadius;
+        if (pc->outlineStyle  >= 0) style  = pc->outlineStyle;
+        if (pc->outlineColor  != 0xFFFFFFFF) color = pc->outlineColor;
+    }
+    if (radius <= 0) return;
+    if (radius > 4) radius = 4;
+    // 没有单独指定颜色时，沿用游戏/对象级 hook 已算好的阴影色。
+    if (color == 0xFFFFFFFF) color = fallbackColor;
+
+    HDC hdc = *(HDC*)((BYTE*)self + 0x7C);   // IDA: sub_10004F20 用 [esi+7Ch]
+    if (!hdc) return;
+
+    g_realSetTextColor(hdc, color);
+    g_realSetBkMode(hdc, 1);                  // TRANSPARENT
+
+    // style=0：只画 ±dx / ±dy（等价于原版 4 方向，半径可调）
+    // style=1：画 Chebyshev 环，含斜角，描边更连续（默认）
+    for (int r = 1; r <= radius; ++r) {
+        for (int dy = -r; dy <= r; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                if (style == 0) {
+                    if ((dx != 0 && dy != 0) ||
+                        (dx != 0 && dx != r && dx != -r) ||
+                        (dy != 0 && dy != r && dy != -r)) continue;
+                } else {
+                    if (dx != -r && dx != r && dy != -r && dy != r) continue;
+                }
+                if (dx == 0 && dy == 0) continue;
+                g_realTextOutA(hdc, x + dx, y + dy, str, len);
+            }
+        }
+    }
+}
+
+// 原函数 6 个栈参数（含返回地址）：
+//   [esp] ret  [esp+4] x  [esp+8] y  [esp+0xC] str  [esp+0x10] len  [esp+0x14] color
+// ecx = self。这里保存所有 callee-save 寄存器，重写为普通 __cdecl 调用，
+// 最后 retn 14h 保持 __userpurge 的清栈约定。
+__declspec(naked) static void DetourShadowDrawOutline()
+{
+    __asm {
+        push ebx
+        push ebp
+        push esi
+        push edi
+        push ecx
+        // [esp+00]=self [esp+04]=edi [esp+08]=esi [esp+0C]=ebp
+        // [esp+10]=ebx [esp+14]=ret [esp+18]=x [esp+1C]=y
+        // [esp+20]=str [esp+24]=len [esp+28]=color
+        mov eax, dword ptr [esp+14h]
+        mov ecx, dword ptr [esp+18h]
+        mov edx, dword ptr [esp+1Ch]
+        mov ebx, dword ptr [esp+20h]
+        mov esi, dword ptr [esp+24h]
+        mov edi, dword ptr [esp+28h]
+        mov ebp, dword ptr [esp+00h]
+        push edi                 // color
+        push esi                 // len
+        push ebx                 // str
+        push edx                 // y
+        push ecx                 // x
+        push ebp                 // self
+        push eax                 // ret
+        call OnShadowDrawOutline
+        add esp, 1Ch
+        pop ecx
+        pop edi
+        pop esi
+        pop ebp
+        pop ebx
+        retn 14h
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [Emboss outline] 浮雕大字（主菜单、战役标题、将领姓名）
+// ---------------------------------------------------------------------------
+// EmbossLabelClass 不走 GDI 正文路径：sub_10003C40 先把文字画成洋红 mask，
+// 再由 sub_10002480 按亮度系数逐像素染色。上面的 sub_10004F20 hook 覆盖不到
+// 标题类文字，所以这里整段替换 sub_10003C40，在画 mask 时额外画一圈文字。
+// 只在 x==1&&y==1 那一层（最近的浮雕阴影层）加描边，避免 7 层重复描边。
+// 描边颜色仍是洋红 mask，最终颜色由该层 ShadowBrightness 决定。
+static void __cdecl OnEmbossMaskDraw(int x, int y, LPCSTR text,
+                                     void* obj, HFONT font)
+{
+    InitOutlineGdi();
+    if (!g_beginPreDraw || !g_endPreDraw || !g_realTextOutA ||
+        !g_realCreatePen || !g_realCreateSolidBrush || !g_realSelectObject ||
+        !g_realRectangle || !g_realDeleteObject || !g_realSetBkColor ||
+        !g_realSetBkMode || !g_realSetTextColor) return;
+    if (!text || !obj || !font) return;
+    int len = (int)strlen(text);
+
+    HDC hdc = g_beginPreDraw(obj);
+    if (!hdc) return;
+
+    HPEN pen = g_realCreatePen(0, 0, 0xFF);
+    HBRUSH brush = g_realCreateSolidBrush(0xFF);
+    HGDIOBJ oldBrush = g_realSelectObject(hdc, brush);
+    HGDIOBJ oldPen = g_realSelectObject(hdc, pen);
+    BYTE* o = (BYTE*)obj;
+    int w = *(int*)(o + 0x50) - *(int*)(o + 0x48);
+    int h = *(int*)(o + 0x4C) - *(int*)(o + 0x44);
+    g_realRectangle(hdc, 0, 0, w, h);
+    g_realDeleteObject(brush);
+    g_realDeleteObject(pen);
+    g_realSetBkColor(hdc, 0xFF);
+    g_realSetBkMode(hdc, 2);
+    g_realSetTextColor(hdc, 0xFF00FF);
+    HGDIOBJ oldFont = g_realSelectObject(hdc, font);
+
+    g_realTextOutA(hdc, x, y, text, len);
+
+    if (g_cfg.outlineEnabled && x == 1 && y == 1) {
+        int radius = g_cfg.emboss.outlineRadius >= 0 ?
+                     g_cfg.emboss.outlineRadius : g_cfg.outlineRadius;
+        int style  = g_cfg.emboss.outlineStyle  >= 0 ?
+                     g_cfg.emboss.outlineStyle  : g_cfg.outlineStyle;
+        if (radius > 4) radius = 4;
+        g_realSetTextColor(hdc, 0xFF00FF);
+        for (int r = 1; r <= radius; ++r) {
+            for (int dy = -r; dy <= r; ++dy) {
+                for (int dx = -r; dx <= r; ++dx) {
+                    if (style == 0) {
+                        if ((dx != 0 && dy != 0) ||
+                            (dx != 0 && dx != r && dx != -r) ||
+                            (dy != 0 && dy != r && dy != -r)) continue;
+                    } else {
+                        if (dx != -r && dx != r && dy != -r && dy != r) continue;
+                    }
+                    if (dx == 0 && dy == 0) continue;
+                    g_realTextOutA(hdc, dx, dy, text, len);
+                }
+            }
+        }
+    }
+
+    g_realSelectObject(hdc, oldFont);
+    g_endPreDraw(obj);
+    (void)oldBrush; (void)oldPen;   // 原版也不恢复 brush/pen，保持一致
+}
+
+__declspec(naked) static void DetourEmbossMaskDraw()
+{
+    __asm {
+        push ebx
+        push ebp
+        push esi
+        push edi
+        push ecx
+        // THREE-DWORD 结构体按值传栈：[esp+20]=text [esp+24]=obj [esp+28]=font
+        // [esp+14]=ret [esp+18]=x [esp+1C]=y
+        mov eax, dword ptr [esp+18h]   // x
+        mov ecx, dword ptr [esp+1Ch]   // y
+        mov edx, dword ptr [esp+20h]   // text
+        mov ebx, dword ptr [esp+24h]   // obj
+        mov esi, dword ptr [esp+28h]   // font
+        push esi                       // font
+        push ebx                       // obj
+        push edx                       // text
+        push ecx                       // y
+        push eax                       // x
+        call OnEmbossMaskDraw
+        add esp, 14h
+        pop ecx
+        pop edi
+        pop esi
+        pop ebp
+        pop ebx
+        retn
+    }
+}
+
+static void InstallEmbossOutlineHook(HMODULE draw)
+{
+    if (g_embossHookInstalled) return;
+    g_embossHookInstalled = TRUE;
+
+    if (!g_cfg.outlineEnabled) {
+        Log("Font.Outline=0，浮雕标题保持原样\n");
+        return;
+    }
+    InitOutlineGdi(draw);
+    if (!g_beginPreDraw || !g_endPreDraw || !g_realCreatePen) {
+        Log("!! [Emboss outline] 取不到绘制入口，跳过\n");
+        return;
+    }
+    BYTE* target = (BYTE*)draw + g_cfg.embossDrawRVA;
+    static const BYTE expect[5] = { 0x51, 0x56, 0x57, 0x8B, 0x7C };
+    if (memcmp(target, expect, sizeof(expect)) != 0) {
+        Log("!! [Emboss outline] EmbossDrawRVA=0x%X 字节不匹配，跳过\n",
+            g_cfg.embossDrawRVA);
+        return;
+    }
+    DWORD oldProt = 0;
+    if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        Log("!! [Emboss outline] VirtualProtect 失败 err=%lu\n", GetLastError());
+        return;
+    }
+    *target = 0xE9;
+    DWORD rel = (DWORD)((BYTE*)DetourEmbossMaskDraw - (target + 5));
+    memcpy(target + 1, &rel, 4);
+    FlushInstructionCache(GetCurrentProcess(), target, 5);
+    VirtualProtect(target, 5, oldProt, &oldProt);
+    Log("✓ [Emboss outline] 浮雕描边 hook 已装：RVA=0x%X radius=%d style=%d\n",
+        g_cfg.embossDrawRVA,
+        g_cfg.emboss.outlineRadius >= 0 ? g_cfg.emboss.outlineRadius : g_cfg.outlineRadius,
+        g_cfg.emboss.outlineStyle >= 0 ? g_cfg.emboss.outlineStyle : g_cfg.outlineStyle);
+}
+
+static void InstallOutlineHook(HMODULE draw)
+{
+    if (g_outlineHookInstalled) return;
+    g_outlineHookInstalled = TRUE;
+
+    if (!g_cfg.outlineEnabled) {
+        Log("Font.Outline=0，保持游戏原 4 方向阴影\n");
+        return;
+    }
+    InitOutlineGdi();
+    if (!g_realTextOutA || !g_realSetTextColor || !g_realSetBkMode) {
+        Log("!! [Outline] 取不到 gdi32 入口，跳过描边 hook\n");
+        return;
+    }
+
+    g_drawBase = (DWORD)draw;   // HookSetTextColor=0 时也要能分派路径
+    BYTE* target = (BYTE*)draw + g_cfg.shadowDrawRVA;
+    static const BYTE expect[5] = { 0x8B, 0x44, 0x24, 0x14, 0x53 };
+    if (memcmp(target, expect, sizeof(expect)) != 0) {
+        Log("!! [Outline] ShadowDrawRVA=0x%X 字节不匹配(%02X %02X %02X %02X %02X)，跳过\n",
+            g_cfg.shadowDrawRVA, target[0], target[1], target[2], target[3], target[4]);
+        return;
+    }
+
+    g_shadowDrawBack = target + 5;
+    DWORD oldProt = 0;
+    if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        Log("!! [Outline] VirtualProtect 失败 err=%lu\n", GetLastError());
+        return;
+    }
+    *target = 0xE9;                                  // jmp rel32，整段替换
+    DWORD rel = (DWORD)((BYTE*)DetourShadowDrawOutline - (target + 5));
+    memcpy(target + 1, &rel, 4);
+    FlushInstructionCache(GetCurrentProcess(), target, 5);
+    VirtualProtect(target, 5, oldProt, &oldProt);
+    Log("✓ [Outline] 描边 hook 已装：RVA=0x%X radius=%d style=%d color=%08X\n",
+        g_cfg.shadowDrawRVA, g_cfg.outlineRadius, g_cfg.outlineStyle,
+        g_cfg.outlineColor);
+}
+
+// ---------------------------------------------------------------------------
 // [Emboss] EmbossLabelClass — 像素染色浮雕字
 // ---------------------------------------------------------------------------
 // 颜色不是 COLORREF，而是 sub_10002480(surface, a2_float, color_key) 的
@@ -1158,6 +1575,8 @@ static void InstallDrawHooks()
     InstallLabelSetTextHook(draw);
     InstallEditPredrawHook(draw);
     InstallSetTextColorHook(draw);
+    InstallOutlineHook(draw);
+    InstallEmbossOutlineHook(draw);
     InstallEmbossHooks(draw);
     InstallColorKeyFix(draw);
     InstallTestCoopHook(draw);
@@ -1481,6 +1900,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*lpReserved*/)
     LogW(L"Font: name=%s scale=%.2f color=%08X shadow=%08X shadowOn=%d\n",
          g_cfg.fontName, g_cfg.fontSizeScale, g_cfg.textColor,
          g_cfg.shadowColor, g_cfg.shadowEnabled);
+    Log("Font.Outline: enabled=%d color=%08X radius=%d style=%d label(r=%d,s=%d) edit(r=%d,s=%d)\n",
+        g_cfg.outlineEnabled, g_cfg.outlineColor, g_cfg.outlineRadius, g_cfg.outlineStyle,
+        g_cfg.label.outlineRadius, g_cfg.label.outlineStyle,
+        g_cfg.edit.outlineRadius, g_cfg.edit.outlineStyle);
     Log("Font.Label : text=%08X shadow=%08X on=%d\n",
         g_cfg.label.textColor, g_cfg.label.shadowColor, g_cfg.label.shadowEnabled);
     Log("Font.Edit  : text=%08X shadow=%08X on=%d\n",

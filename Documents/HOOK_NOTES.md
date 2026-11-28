@@ -536,3 +536,65 @@ PG3Draw hook 安装**，导致只有 `FixTestCoop` 或 `FixNiceBlit` 打开时�
 `[Render] ForceBPP=0 / WindowMode=0`，`[Crash] NiceBlitEntryFix=0 /
 NiceBlitCrashFix=1`。窗口化功能仍保留为实验选项，但默认关闭并在 ini
 中明确标注战场花屏限制。
+
+---
+
+## 15. 字体描边（2026-11-28 晚）
+
+### 15.1 需求与思路
+
+游戏画面按 800x600 拉伸，原版阴影只有 4 个 ±1 像素方向，放大后几乎糊掉。
+新增 `[Font] Outline*`，把「阴影」升级为半径可调的环形描边：
+- `OutlineRadius=1` → 8 个方向（含斜角），比原版 4 方向更连续；
+- `OutlineRadius=2..4` → Chebyshev 环，半径越大越粗；
+- `OutlineStyle=0` 可退回四方向（半径仍可调）。
+默认 `OutlineEnabled=1 / OutlineColor=(继承 ShadowColor=000000) /
+OutlineRadius=1 / OutlineStyle=1`。
+
+### 15.2 两条 GDI 路径（IDA 实测）
+
+1. **Label / Edit / 版本号**：`sub_10004F20`（RVA `0x4F20`）
+   ```
+   SetTextColor(hdc, [self+0x7C 阴影色]); SetBkMode(hdc, TRANSPARENT);
+   TextOutA(x-1,y) / (x,y-1) / (x+1,y) / (x,y+1)
+   ```
+   入口字节 `8B 44 24 14 53`，整段替换为 naked detour：保存 callee-save
+   寄存器 → 读原 6 个栈参数 → 调 `OnShadowDrawOutline` → `retn 14h`。
+   描边只画轮廓，正文仍由调用方随后画一次。按返回地址分派
+   `[Font.Label]` / `[Font.Edit]` 的独立覆盖。
+
+2. **浮雕大字（"战役"标题、将领姓名）**：`sub_10003C40`（RVA `0x3C40`）
+   - 原函数把文字画成洋红 mask，再由 `sub_10002480` 按亮度染色；
+   - 入口字节 `51 56 57 8B 7C`，整段替换为等价实现，并在
+     `x==1 && y==1` 那一层（最近的浮雕阴影层）额外画一圈 mask；
+   - ★ 第三个参数是**按值传栈的 3-dword 结构体**（text / obj / font），
+     不是结构体指针；一开始按指针解引用导致画面全黑，已修正。
+   - 描边颜色由该层 `ShadowBrightness` 决定，`OutlineColor` 不适用。
+
+### 15.3 ini 面板
+
+```ini
+[Font]
+OutlineEnabled=1        ; 0 = 完全保持原样
+OutlineColor=           ; 留空 = 继承 ShadowColor(000000)
+OutlineRadius=1         ; 0..4，实测 3 会糊成黑块，建议 1~2
+OutlineStyle=1          ; 0=四方向 1=八方向
+
+[Font.Label] / [Font.Edit] / [Font.Emboss]
+OutlineColor=           ; 留空继承（Emboss 忽略此值）
+OutlineRadius=-1        ; -1 继承
+OutlineStyle=-1
+```
+
+### 15.4 验证
+
+- `Documents/outline_debug_menu.bmp`：日志确认 hook 被调用
+  （`retRVA=0x5B9A`，color=`00000000`）；
+- `Documents/emboss_outline_campaign3.bmp`：极端参数
+  `OutlineColor=FF0000 / Radius=3`，标题出现粗黑块，证明浮雕路径已覆盖；
+- 恢复默认后 `Documents/outline_final_campaign.bmp`：画面正常，
+  左上标题区域与关闭描边基线有 986 像素差异（描边生效），无花屏/崩溃；
+- `verify.py` 通过（免 CD 特征码、32-bit PE、无 AIGC 指纹注入）。
+
+**已知限制**：主菜单中央那几行大字不是上述两条路径绘制的，描边 hook
+覆盖不到；游戏其他界面的标签、版本号与浮雕标题已覆盖。
